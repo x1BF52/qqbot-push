@@ -32,7 +32,7 @@ MARKER_FILE=".qqbot-push-managed"
 NEW_CONFIG_CREATED=0
 
 cleanup() {
-  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" ]]; then
+  if [[ -n "$TMP_DIR" && -d "$TMP_DIR" && "${PRESERVE_TMP:-0}" -ne 1 ]]; then
     rm -rf "$TMP_DIR"
   fi
 }
@@ -76,6 +76,7 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
   qqbot-push log          查看最近 30 条日志
   qqbot-push test         发送一条测试推送到 default 通道
   qqbot-push token        查看已配置通道的 push_token
+  qqbot-push tls          配置或关闭 HTTPS（外置证书 / 自签证书）
   qqbot-push uninstall    卸载程序与服务（加 --purge 一并删除已知配置文件）
 
 选项:
@@ -96,7 +97,7 @@ EOF
 
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    install|update|uninstall|bind|restart|start|stop|status|log|logs|test|token|menu)
+    install|update|uninstall|bind|restart|start|stop|status|log|logs|test|token|tls|menu)
       MODE="$1"
       [[ "$MODE" == "start" ]] && MODE="restart"
       [[ "$MODE" == "logs" ]] && MODE="log"
@@ -195,8 +196,23 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -e "${BASH_SOURCE[0]}" ]]; then
   [[ -f "$SELF_PATH" ]] && SELF_DIR="$(cd "$(dirname "$SELF_PATH")" && pwd)"
 fi
 
-# Only auto-bind INSTALL_DIR to SELF_DIR when SELF_DIR carries the managed marker file
-if [[ "$DIR_EXPLICIT" -eq 0 && -n "$SELF_DIR" && -f "$SELF_DIR/$MARKER_FILE" && "$LOCAL" -eq 0 ]]; then
+has_marker_type() {
+  local dir="$1" expected="$2"
+  local mf="$dir/$MARKER_FILE"
+  [[ -f "$mf" ]] || return 1
+  if grep -qx "TYPE=${expected}" "$mf" 2>/dev/null; then
+    return 0
+  fi
+  # Backward compatibility with pre-0.3.0 install markers lacking TYPE=
+  if [[ "$expected" == "install" ]] && ! grep -q "^TYPE=" "$mf" 2>/dev/null; then
+    grep -qx "MANAGED_BY=qqbot-push" "$mf" 2>/dev/null && [[ -f "$dir/node/qqbot-server.mjs" ]]
+    return $?
+  fi
+  return 1
+}
+
+# Only auto-bind INSTALL_DIR to SELF_DIR when SELF_DIR carries an install marker
+if [[ "$DIR_EXPLICIT" -eq 0 && -n "$SELF_DIR" && "$LOCAL" -eq 0 ]] && has_marker_type "$SELF_DIR" install; then
   INSTALL_DIR="$SELF_DIR"
 fi
 
@@ -218,7 +234,7 @@ load_marker_meta() {
 write_marker_meta() {
   ensure_tmp || return 1
   local tmp_m="$TMP_DIR/marker"
-  printf 'MANAGED_BY=qqbot-push\nBIN_DIR=%s\nCONFIG_DIR=%s\nNO_SERVICE=%s\n' \
+  printf 'MANAGED_BY=qqbot-push\nTYPE=install\nBIN_DIR=%s\nCONFIG_DIR=%s\nNO_SERVICE=%s\n' \
     "$BIN_DIR" "$CONFIG_DIR" "$NO_SERVICE" > "$tmp_m" || return 1
   local staged
   staged="$(mktemp "$INSTALL_DIR/.marker.XXXXXX")" || return 1
@@ -248,7 +264,7 @@ fi
 validate_source_params
 
 is_installed() {
-  [[ -f "$INSTALL_DIR/$MARKER_FILE" && -f "$INSTALL_DIR/node/qqbot-server.mjs" ]]
+  has_marker_type "$INSTALL_DIR" install && [[ -f "$INSTALL_DIR/node/qqbot-server.mjs" ]]
 }
 
 detect_init() {
@@ -286,6 +302,28 @@ effective_listen() {
   local from_cfg
   from_cfg="$(read_cfg_listen)"
   printf '%s' "${from_cfg:-$LISTEN_ADDR}"
+}
+
+read_cfg_tls_cert() {
+  local cfg_file="$CONFIG_DIR/server.json"
+  if [[ -f "$cfg_file" ]] && command -v node >/dev/null 2>&1; then
+    QQBOT_CFG="$cfg_file" node -e '
+      try {
+        const c = JSON.parse(require("node:fs").readFileSync(process.env.QQBOT_CFG, "utf8"));
+        if (c.tls && typeof c.tls.cert === "string" && c.tls.cert.trim() && typeof c.tls.key === "string" && c.tls.key.trim()) {
+          console.log(c.tls.cert.trim());
+        }
+      } catch {}
+    ' 2>/dev/null || true
+  fi
+}
+
+effective_scheme() {
+  if [[ -n "$(read_cfg_tls_cert)" ]]; then
+    printf 'https'
+  else
+    printf 'http'
+  fi
 }
 
 service_state_label() {
@@ -408,9 +446,9 @@ install_files() {
     fi
   done
 
-  if [[ -d "$INSTALL_DIR" && ! -f "$INSTALL_DIR/$MARKER_FILE" ]]; then
+  if [[ -d "$INSTALL_DIR" ]] && ! has_marker_type "$INSTALL_DIR" install; then
     if [[ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]]; then
-      err "目标目录 $INSTALL_DIR 已存在且非本脚本管理（缺少 $MARKER_FILE），为防误覆盖已中止。"
+      err "目标目录 $INSTALL_DIR 已存在且非本脚本安装目录，为防误覆盖已中止。"
       return 1
     fi
   fi
@@ -612,9 +650,9 @@ do_bind() {
 
 init_config() {
   local cfg_file="$CONFIG_DIR/server.json"
-  if [[ -d "$CONFIG_DIR" && ! -f "$CONFIG_DIR/$MARKER_FILE" && ! -f "$cfg_file" && ! -f "$CONFIG_DIR/qqbot.json" ]]; then
+  if [[ -d "$CONFIG_DIR" ]] && ! has_marker_type "$CONFIG_DIR" config && [[ ! -f "$cfg_file" && ! -f "$CONFIG_DIR/qqbot.json" ]]; then
     if [[ -n "$(ls -A "$CONFIG_DIR" 2>/dev/null)" ]]; then
-      err "配置目录 $CONFIG_DIR 已存在且非空（缺少 $MARKER_FILE 或 server.json），为防修改既有目录权限已中止。"
+      err "配置目录 $CONFIG_DIR 已存在且非空，为防修改既有目录权限已中止。"
       return 1
     fi
   fi
@@ -627,10 +665,10 @@ init_config() {
   else
     install -d -m 0700 "$CONFIG_DIR" || return 1
   fi
-  if [[ ! -f "$CONFIG_DIR/$MARKER_FILE" ]]; then
+  if ! has_marker_type "$CONFIG_DIR" config; then
     local cfg_m
     cfg_m="$(mktemp "$CONFIG_DIR/.marker.XXXXXX")" || return 1
-    printf 'MANAGED_BY=qqbot-push\n' > "$cfg_m" && chmod 0640 "$cfg_m" && mv -f "$cfg_m" "$CONFIG_DIR/$MARKER_FILE" || {
+    printf 'MANAGED_BY=qqbot-push\nTYPE=config\n' > "$cfg_m" && chmod 0640 "$cfg_m" && mv -f "$cfg_m" "$CONFIG_DIR/$MARKER_FILE" || {
       rm -f "$cfg_m"
       return 1
     }
@@ -896,7 +934,7 @@ do_status() {
   init_sys="$(detect_init)"
   printf '  安装目录: %s\n' "$INSTALL_DIR"
   printf '  配置文件: %s/server.json\n' "$CONFIG_DIR"
-  printf '  监听地址: http://%s\n' "$(effective_listen)"
+  printf '  监听地址: %s://%s\n' "$(effective_scheme)" "$(effective_listen)"
   printf '  服务状态: %b\n' "$(service_state_label)"
   if [[ "$init_sys" == "systemd" && -f /etc/systemd/system/qqbot-push.service ]]; then
     printf '\n'
@@ -953,14 +991,20 @@ do_test() {
     err "未找到配置文件: $cfg_file"
     return 1
   fi
-  local listen
+  local listen scheme tls_cert
   listen="$(effective_listen)"
+  scheme="$(effective_scheme)"
+  tls_cert="$(read_cfg_tls_cert)"
   if ! config_is_ready; then
     err "配置尚未完成，请先运行 qqbot-push bind。"
     return 1
   fi
-  info "正在向 http://${listen}/push 发送测试消息…"
-  QQBOT_CFG="$cfg_file" QQBOT_LISTEN="$listen" node <<'NODE'
+  info "正在向 ${scheme}://${listen}/push 发送测试消息…"
+  local -a extra_env=()
+  if [[ "$scheme" == "https" && -n "$tls_cert" && -r "$tls_cert" ]]; then
+    extra_env=(NODE_EXTRA_CA_CERTS="$tls_cert")
+  fi
+  env "${extra_env[@]}" QQBOT_CFG="$cfg_file" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" node <<'NODE'
 const fs = require("node:fs");
 const c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
 const rawDef = c.default_channel ?? c.defaultChannel;
@@ -971,6 +1015,7 @@ if (typeof token !== "string" || !token.trim()) {
   console.error("缺少 push_token，无法发起测试。");
   process.exit(1);
 }
+const scheme = process.env.QQBOT_SCHEME === "https" ? "https" : "http";
 let target = String(process.env.QQBOT_LISTEN || "127.0.0.1:7319").trim();
 if (target.startsWith("0.0.0.0:")) target = "127.0.0.1:" + target.slice("0.0.0.0:".length);
 else if (target.startsWith("[::]:")) target = "[::1]:" + target.slice("[::]:".length);
@@ -978,7 +1023,7 @@ else if (target.startsWith("*:")) target = "127.0.0.1:" + target.slice(2);
 const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
 (async () => {
   try {
-    const res = await fetch(`http://${target}/push`, {
+    const res = await fetch(`${scheme}://${target}/push`, {
       method: "POST",
       headers: { "authorization": `Bearer ${token.trim()}`, "content-type": "application/json" },
       body: JSON.stringify({ title: "✅ qqbot-push 测试成功", body: "Webhook 转发服务工作正常。" }),
@@ -987,17 +1032,398 @@ const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
     });
     const text = await res.text();
     if (res.ok) {
-      console.log(`\x1b[32m[成功]\x1b[0m HTTP ${res.status}: ${text}`);
+      console.log(`\x1b[32m[完成]\x1b[0m HTTP ${res.status}: ${text}`);
       process.exit(0);
     }
     console.error(`\x1b[31m[错误]\x1b[0m HTTP ${res.status}: ${text}`);
     process.exit(1);
   } catch (e) {
-    console.error(`\x1b[31m[错误]\x1b[0m 无法连接 http://${target}/push: ${e.message}`);
+    const code = e?.cause?.code || e?.code || "";
+    console.error(`\x1b[31m[错误]\x1b[0m 无法连接 ${scheme}://${target}/push: ${e.message}`);
+    if (scheme === "https" && /CERT|TLS|SELF_SIGNED|ALTNAME/i.test(code + " " + (e?.cause?.message || ""))) {
+      console.error("\x1b[33m[注意]\x1b[0m 证书与本机地址不匹配，请改用证书对应的域名测试，或用 curl -k 验证。");
+    }
     process.exit(1);
   }
 })();
 NODE
+}
+
+update_cfg_tls() {
+  local mode="$1" cert_path="${2:-}" key_path="${3:-}" new_listen="${4:-}"
+  local cfg_file="$CONFIG_DIR/server.json"
+  ensure_tmp || return 1
+  local merged
+  merged="$(mktemp "$TMP_DIR/tls-cfg.XXXXXX")" || return 1
+  chmod 0600 "$merged" || { rm -f "$merged"; return 1; }
+  if ! QQBOT_CFG="$cfg_file" QQBOT_TLS_MODE="$mode" QQBOT_CERT="$cert_path" QQBOT_KEY="$key_path" QQBOT_NEW_LISTEN="$new_listen" node <<'NODE' > "$merged"
+const fs = require("node:fs");
+let c;
+try {
+  c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
+} catch {
+  console.error("server.json 无法解析，未作修改。");
+  process.exit(1);
+}
+if (!c || typeof c !== "object" || Array.isArray(c)) {
+  console.error("server.json 顶层必须是 JSON 对象。");
+  process.exit(1);
+}
+if (process.env.QQBOT_TLS_MODE === "enable") {
+  c.tls = { cert: process.env.QQBOT_CERT, key: process.env.QQBOT_KEY };
+} else {
+  delete c.tls;
+}
+if (process.env.QQBOT_NEW_LISTEN) {
+  c.listen = process.env.QQBOT_NEW_LISTEN;
+}
+process.stdout.write(JSON.stringify(c, null, 2) + "\n");
+NODE
+  then
+    rm -f "$merged"
+    return 1
+  fi
+  if ! write_config_atomic "$merged"; then
+    rm -f "$merged"
+    return 1
+  fi
+  rm -f "$merged"
+  return 0
+}
+
+install_secret_file() {
+  local src="$1" dst="$2" mode_grp="$3" mode_user="$4"
+  local staged
+  staged="$(mktemp "$CONFIG_DIR/.tls.XXXXXX")" || return 1
+  local ok_w=0
+  if use_service_group; then
+    chown "root:${SERVICE_USER}" "$staged" && chmod "$mode_grp" "$staged" && cat "$src" > "$staged" && ok_w=1
+  else
+    chmod "$mode_user" "$staged" && cat "$src" > "$staged" && ok_w=1
+  fi
+  if [[ "$ok_w" -eq 1 ]] && mv -f "$staged" "$dst"; then
+    return 0
+  fi
+  rm -f "$staged"
+  return 1
+}
+
+validate_tls_pair() {
+  local cert_p="$1" key_p="$2"
+  if ! QQBOT_CERT="$cert_p" QQBOT_KEY="$key_p" node -e '
+    const fs = require("node:fs");
+    const tls = require("node:tls");
+    tls.createSecureContext({
+      cert: fs.readFileSync(process.env.QQBOT_CERT),
+      key: fs.readFileSync(process.env.QQBOT_KEY),
+      minVersion: "TLSv1.2",
+    });
+  ' >/dev/null 2>&1; then
+    err "证书或私钥无效，或两者不匹配（请检查 PEM 格式，私钥不可加密）。"
+    return 1
+  fi
+  if use_service_group; then
+    if ! su -s /bin/sh "$SERVICE_USER" -c 'test -r "$1" && test -r "$2"' _ "$cert_p" "$key_p" 2>/dev/null; then
+      err "运行用户 ${SERVICE_USER} 无法读取证书或私钥，请先调整文件及父目录权限。"
+      return 1
+    fi
+  fi
+  return 0
+}
+
+maybe_prompt_public_listen() {
+  local cur
+  cur="$(effective_listen)"
+  if [[ "$cur" == 127.0.0.1:* || "$cur" == "[::1]:"* ]]; then
+    local port="${cur##*:}"
+    read -r -p "将监听地址从 ${cur} 改为 0.0.0.0:${port} 供外网访问？[y/N] " ans || ans="n"
+    if [[ "$ans" =~ ^[Yy]$ ]]; then
+      printf '0.0.0.0:%s' "$port"
+      return 0
+    fi
+  fi
+  printf ''
+}
+
+maybe_prompt_loopback_listen() {
+  local cur
+  cur="$(effective_listen)"
+  if [[ "$cur" == 127.0.0.1:* || "$cur" == "[::1]:"* || "$cur" == localhost:* ]]; then
+    printf ''
+    return 0
+  fi
+  local port="${cur##*:}"
+  local target="127.0.0.1:${port}"
+  [[ "$cur" == \[*\]* ]] && target="[::1]:${port}"
+  read -r -p "关闭 HTTPS 后恢复为本机监听 ${target}？[Y/n] " ans || ans=""
+  if [[ "$ans" == "n" || "$ans" == "N" ]]; then
+    warn "已保留公网明文监听 ${cur}，请确保前置有 HTTPS 反代或内网隧道。" >&2
+    printf ''
+    return 0
+  fi
+  printf '%s' "$target"
+}
+
+SELF_SIGNED_MARKER=".qqbot-push-selfsigned"
+
+do_tls() {
+  local cfg_file="$CONFIG_DIR/server.json"
+  if [[ ! -f "$cfg_file" ]]; then
+    err "未找到配置文件: $cfg_file"
+    return 1
+  fi
+  if [[ ! -t 0 ]]; then
+    err "qqbot-push tls 需要交互终端。"
+    return 1
+  fi
+
+  local cur_cert
+  cur_cert="$(read_cfg_tls_cert)"
+  if [[ -n "$cur_cert" ]]; then
+    info "当前 HTTPS: 已开启 ($cur_cert)"
+  else
+    info "当前 HTTPS: 未开启"
+  fi
+  printf '\n'
+  printf '  \033[32m1.\033[0m 使用已有证书\n'
+  printf '  \033[32m2.\033[0m 生成自签证书并开启\n'
+  printf '  \033[32m3.\033[0m 关闭 HTTPS\n'
+  printf '  \033[90m0. 返回\033[0m\n\n'
+  read -r -p "选择 [0-3]: " c || return 0
+  printf '\n'
+
+  ensure_tmp || return 1
+  local cfg_bak
+  cfg_bak="$(mktemp "$TMP_DIR/cfg.bak.XXXXXX")" || return 1
+  chmod 0600 "$cfg_bak" && cp "$cfg_file" "$cfg_bak" || { rm -f "$cfg_bak"; return 1; }
+
+  local changed=0
+  local wrote_selfsigned=0
+  local dst_crt="$CONFIG_DIR/selfsigned.crt"
+  local dst_key="$CONFIG_DIR/selfsigned.key"
+  local ss_marker="$CONFIG_DIR/$SELF_SIGNED_MARKER"
+  local bak_crt="" bak_key="" had_ss_marker=0
+
+  cleanup_tls_baks() {
+    rm -f "$cfg_bak" "$bak_crt" "$bak_key"
+  }
+  rollback_selfsigned() {
+    local rb_ok=1
+    if [[ -n "$bak_crt" ]]; then
+      if ! install_secret_file "$bak_crt" "$dst_crt" 0644 0644; then
+        err "恢复旧证书失败: $dst_crt"
+        rb_ok=0
+      fi
+    else
+      rm -f "$dst_crt" || rb_ok=0
+    fi
+    if [[ -n "$bak_key" ]]; then
+      if ! install_secret_file "$bak_key" "$dst_key" 0640 0600; then
+        err "恢复旧私钥失败: $dst_key"
+        rb_ok=0
+      fi
+    else
+      rm -f "$dst_key" || rb_ok=0
+    fi
+    if [[ "$had_ss_marker" -eq 1 ]]; then
+      local rmk=""
+      if rmk="$(mktemp "$TMP_DIR/rmk.XXXXXX")"; then
+        printf 'MANAGED_BY=qqbot-push-selfsigned\n' > "$rmk"
+        if ! install_secret_file "$rmk" "$ss_marker" 0640 0600; then
+          err "恢复自签证书标记失败: $ss_marker"
+          rb_ok=0
+        fi
+        rm -f "$rmk"
+      else
+        err "恢复自签证书标记失败（无法创建临时文件）"
+        rb_ok=0
+      fi
+    else
+      rm -f "$ss_marker" || rb_ok=0
+    fi
+    if [[ "$rb_ok" -ne 1 ]]; then
+      PRESERVE_TMP=1
+      err "备份文件已保留在 $TMP_DIR（权限 0700），请手动恢复后删除。"
+      return 1
+    fi
+    return 0
+  }
+
+  case "$c" in
+    1)
+      read -r -p "证书路径 (cert.pem): " cert_p || { cleanup_tls_baks; return 1; }
+      read -r -p "私钥路径 (key.pem): " key_p || { cleanup_tls_baks; return 1; }
+      cert_p="$(norm_path "$cert_p")"
+      key_p="$(norm_path "$key_p")"
+      if [[ -z "$cert_p" || "$cert_p" != /* || ! -f "$cert_p" ]]; then
+        cleanup_tls_baks
+        err "证书文件不存在: $cert_p"
+        return 1
+      fi
+      if [[ -z "$key_p" || "$key_p" != /* || ! -f "$key_p" ]]; then
+        cleanup_tls_baks
+        err "私钥文件不存在: $key_p"
+        return 1
+      fi
+      local real_cert real_key
+      real_cert="$(readlink -f "$cert_p" 2>/dev/null || printf '%s' "$cert_p")"
+      real_key="$(readlink -f "$key_p" 2>/dev/null || printf '%s' "$key_p")"
+      if [[ "$(detect_init)" == "systemd" && ("$real_cert" == /root/* || "$real_cert" == /home/* || "$real_key" == /root/* || "$real_key" == /home/*) ]]; then
+        cleanup_tls_baks
+        err "systemd 启用了 ProtectHome，无法读取 /root 或 /home 下的证书，请移至 /etc/qqbot-push 或 /etc/ssl。"
+        return 1
+      fi
+      if ! validate_tls_pair "$cert_p" "$key_p"; then
+        cleanup_tls_baks
+        return 1
+      fi
+      local new_listen
+      new_listen="$(maybe_prompt_public_listen)"
+      update_cfg_tls enable "$cert_p" "$key_p" "$new_listen" || { cleanup_tls_baks; return 1; }
+      changed=1
+      ;;
+    2)
+      if ! command -v openssl >/dev/null 2>&1; then
+        cleanup_tls_baks
+        err "未找到 openssl，请先安装 openssl。"
+        return 1
+      fi
+      [[ -f "$ss_marker" ]] && had_ss_marker=1
+      if [[ (-e "$dst_crt" || -e "$dst_key") && "$had_ss_marker" -eq 0 ]]; then
+        cleanup_tls_baks
+        err "$CONFIG_DIR 已存在非托管的 selfsigned 证书文件，拒绝覆盖。"
+        return 1
+      fi
+      read -r -p "可选域名或公网 IP（直接回车仅限本机）: " extra_san || extra_san=""
+      local san="IP:127.0.0.1,IP:::1,DNS:localhost"
+      local cn="localhost"
+      if [[ -n "$extra_san" ]]; then
+        if [[ "$extra_san" == -* || ! "$extra_san" =~ ^[A-Za-z0-9.:-]+$ ]]; then
+          cleanup_tls_baks
+          err "无效的域名或 IP: $extra_san"
+          return 1
+        fi
+        cn="$extra_san"
+        if [[ "$extra_san" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || "$extra_san" == *:* ]]; then
+          san="${san},IP:${extra_san}"
+        else
+          san="${san},DNS:${extra_san}"
+        fi
+      fi
+      local t_cert t_key
+      t_cert="$(mktemp "$TMP_DIR/cert.XXXXXX")" || { cleanup_tls_baks; return 1; }
+      t_key="$(mktemp "$TMP_DIR/key.XXXXXX")" || { rm -f "$t_cert"; cleanup_tls_baks; return 1; }
+      if ! chmod 0600 "$t_key"; then
+        rm -f "$t_cert" "$t_key"; cleanup_tls_baks; return 1
+      fi
+      if ! openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -nodes -days 365 -subj "/CN=${cn}" -addext "subjectAltName=${san}" \
+        -keyout "$t_key" -out "$t_cert" >/dev/null 2>&1; then
+        rm -f "$t_cert" "$t_key"; cleanup_tls_baks
+        err "生成自签证书失败。"
+        return 1
+      fi
+      if [[ -f "$dst_crt" ]]; then
+        bak_crt="$(mktemp "$TMP_DIR/bak.crt.XXXXXX")" || { rm -f "$t_cert" "$t_key"; cleanup_tls_baks; return 1; }
+        if ! chmod 0600 "$bak_crt" || ! cp "$dst_crt" "$bak_crt"; then
+          rm -f "$t_cert" "$t_key"; cleanup_tls_baks
+          err "备份旧证书失败，已中止。"
+          return 1
+        fi
+      fi
+      if [[ -f "$dst_key" ]]; then
+        bak_key="$(mktemp "$TMP_DIR/bak.key.XXXXXX")" || { rm -f "$t_cert" "$t_key"; cleanup_tls_baks; return 1; }
+        if ! chmod 0600 "$bak_key" || ! cp "$dst_key" "$bak_key"; then
+          rm -f "$t_cert" "$t_key"; cleanup_tls_baks
+          err "备份旧私钥失败，已中止。"
+          return 1
+        fi
+      fi
+      if ! install_secret_file "$t_cert" "$dst_crt" 0644 0644 || \
+         ! install_secret_file "$t_key" "$dst_key" 0640 0600; then
+        rm -f "$t_cert" "$t_key"
+        if rollback_selfsigned; then
+          cleanup_tls_baks
+          err "写入证书或私钥失败，已恢复原文件。"
+        fi
+        return 1
+      fi
+      rm -f "$t_cert" "$t_key"
+      local t_mk
+      if ! t_mk="$(mktemp "$TMP_DIR/ssmk.XXXXXX")"; then
+        if rollback_selfsigned; then cleanup_tls_baks; fi
+        return 1
+      fi
+      printf 'MANAGED_BY=qqbot-push-selfsigned\n' > "$t_mk"
+      if ! install_secret_file "$t_mk" "$ss_marker" 0640 0600; then
+        rm -f "$t_mk"
+        if rollback_selfsigned; then
+          cleanup_tls_baks
+          err "写入自签证书标记失败，已恢复原文件。"
+        fi
+        return 1
+      fi
+      rm -f "$t_mk"
+      wrote_selfsigned=1
+      if ! validate_tls_pair "$dst_crt" "$dst_key"; then
+        if rollback_selfsigned; then cleanup_tls_baks; fi
+        return 1
+      fi
+      local new_listen
+      new_listen="$(maybe_prompt_public_listen)"
+      if ! update_cfg_tls enable "$dst_crt" "$dst_key" "$new_listen"; then
+        if rollback_selfsigned; then cleanup_tls_baks; fi
+        return 1
+      fi
+      changed=1
+      warn "第三方 Webhook 客户端通常不信任自签证书，跨网使用建议换正式证书。"
+      ;;
+    3)
+      if [[ -z "$cur_cert" ]]; then
+        cleanup_tls_baks
+        info "HTTPS 当前未开启。"
+        return 0
+      fi
+      local new_listen
+      new_listen="$(maybe_prompt_loopback_listen)"
+      update_cfg_tls disable "" "" "$new_listen" || { cleanup_tls_baks; return 1; }
+      changed=1
+      ;;
+    0) cleanup_tls_baks; return 0 ;;
+    *) cleanup_tls_baks; warn "无效选项: $c"; return 0 ;;
+  esac
+
+  if [[ "$changed" -eq 1 && "$(id -u)" -eq 0 && "$NO_SERVICE" -eq 0 ]]; then
+    if [[ -f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push ]]; then
+      if ! config_is_ready || ! do_restart; then
+        err "新配置校验或启动失败，正在回滚…"
+        local rollback_ok=1
+        if ! write_config_atomic "$cfg_bak"; then
+          err "回滚 server.json 失败，请手动检查 $cfg_file"
+          rollback_ok=0
+        fi
+        if [[ "$wrote_selfsigned" -eq 1 ]]; then
+          if ! rollback_selfsigned; then
+            rollback_ok=0
+          fi
+        fi
+        if [[ "$rollback_ok" -eq 1 ]]; then
+          cleanup_tls_baks
+          do_restart >/dev/null 2>&1 || warn "旧配置已恢复，但服务未能自动重启，请运行 qqbot-push log 排查。"
+        else
+          PRESERVE_TMP=1
+          err "回滚未完全成功，已跳过自动重启；备份保留在 $TMP_DIR（权限 0700）。"
+        fi
+        return 1
+      fi
+    fi
+  fi
+  cleanup_tls_baks
+  if [[ "$c" == "3" ]]; then
+    ok "已关闭 HTTPS"
+  else
+    ok "HTTPS 配置已生效"
+  fi
 }
 
 do_uninstall() {
@@ -1021,8 +1447,8 @@ do_uninstall() {
     fi
   fi
 
-  if [[ ! -f "$INSTALL_DIR/$MARKER_FILE" ]]; then
-    err "未在 $INSTALL_DIR 找到归属标记 $MARKER_FILE，拒绝移除服务或删除目录。"
+  if ! has_marker_type "$INSTALL_DIR" install; then
+    err "未在 $INSTALL_DIR 找到安装归属标记，拒绝移除服务或删除目录。"
     return 1
   fi
 
@@ -1063,9 +1489,12 @@ do_uninstall() {
   if [[ "$PURGE" -eq 1 && -d "$CONFIG_DIR" ]]; then
     local real_cfg
     real_cfg="$(readlink -f "$CONFIG_DIR" 2>/dev/null || printf '%s' "$CONFIG_DIR")"
-    if [[ ! -f "$CONFIG_DIR/$MARKER_FILE" ]]; then
-      warn "配置目录 $CONFIG_DIR 缺少归属标记 $MARKER_FILE，已跳过 --purge 删除。"
+    if ! has_marker_type "$CONFIG_DIR" config; then
+      warn "配置目录 $CONFIG_DIR 缺少配置归属标记，已跳过 --purge 删除。"
     elif [[ -n "$real_cfg" && "$real_cfg" != "/" && "$real_cfg" != "$real_home" ]]; then
+      if [[ -f "$CONFIG_DIR/$SELF_SIGNED_MARKER" ]]; then
+        rm -f "$CONFIG_DIR/selfsigned.crt" "$CONFIG_DIR/selfsigned.key" "$CONFIG_DIR/$SELF_SIGNED_MARKER"
+      fi
       rm -f "$CONFIG_DIR/server.json" "$CONFIG_DIR/qqbot.json" "$CONFIG_DIR/env" "$CONFIG_DIR/$MARKER_FILE"
       rmdir "$CONFIG_DIR" 2>/dev/null && ok "已删除配置目录: $CONFIG_DIR" || \
         warn "已删除已知配置文件，但 $CONFIG_DIR 非空，保留其余文件。"
@@ -1106,7 +1535,7 @@ do_install_or_update() {
   printf '\n\033[1;32m%s\033[0m\n' "$([[ "$action" == "update" ]] && echo "更新完成" || echo "安装完成")"
   printf '  目录: %s\n' "$INSTALL_DIR"
   printf '  配置: %s/server.json\n' "$CONFIG_DIR"
-  printf '  地址: http://%s\n' "$listen_now"
+  printf '  地址: %s://%s\n' "$(effective_scheme)" "$listen_now"
   printf '  命令: qqbot-push\n'
   if [[ "$NEW_CONFIG_CREATED" -eq 1 ]]; then
     printf '  密钥: qqbot-push token\n'
@@ -1130,7 +1559,7 @@ do_menu() {
   while true; do
     banner
     printf '  状态: %b\n' "$(service_state_label)"
-    printf '  地址: http://%s\n' "$(effective_listen)"
+    printf '  地址: %s://%s\n' "$(effective_scheme)" "$(effective_listen)"
     printf '  配置: %s/server.json\n\n' "$CONFIG_DIR"
     printf '  \033[32m1.\033[0m 更新程序\n'
     printf '  \033[32m2.\033[0m 绑定 QQ\n'
@@ -1139,10 +1568,11 @@ do_menu() {
     printf '  \033[32m5.\033[0m 服务状态\n'
     printf '  \033[32m6.\033[0m 查看日志\n'
     printf '  \033[32m7.\033[0m 测试推送\n'
-    printf '  \033[32m8.\033[0m 查看密钥\n\n'
-    printf '  \033[90m9. 卸载\033[0m\n'
+    printf '  \033[32m8.\033[0m 查看密钥\n'
+    printf '  \033[32m9.\033[0m HTTPS 设置\n\n'
+    printf '  \033[90mu. 卸载\033[0m\n'
     printf '  \033[90m0. 退出\033[0m\n\n'
-    read -r -p "选择 [0-9]: " choice || break
+    read -r -p "选择 [0-9/u]: " choice || break
     printf '\n'
     case "$choice" in
       1)
@@ -1159,7 +1589,8 @@ do_menu() {
       6) do_log ;;
       7) do_test || true ;;
       8) do_token || true ;;
-      9) do_uninstall && exit 0 || true ;;
+      9) do_tls || true ;;
+      u|U) do_uninstall && exit 0 || true ;;
       0) exit 0 ;;
       *) warn "无效选项: $choice" ;;
     esac
@@ -1188,6 +1619,7 @@ main() {
     log) do_log ;;
     test) do_test ;;
     token) do_token ;;
+    tls) do_tls ;;
     menu) do_menu ;;
   esac
 }

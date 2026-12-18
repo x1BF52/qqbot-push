@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.1.1"
+__version__ = "0.3.0"
 
 QQ_TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 QQ_TOKEN_HOSTS = {"api.bot.qq.com", "bots.qq.com"}
@@ -242,10 +242,7 @@ def format_qq_markdown(title: str, body: str) -> str:
 
 
 def _read_body(resp: object) -> str:
-    try:
-        raw = resp.read()  # type: ignore[attr-defined]
-    except Exception:
-        return ""
+    raw = resp.read()  # type: ignore[attr-defined]
     if isinstance(raw, bytes):
         return raw.decode("utf-8", "replace")
     if raw is None:
@@ -274,9 +271,13 @@ def _http_request(
         resp = op.open(req, timeout=timeout)  # type: ignore[attr-defined]
     except urllib.error.HTTPError as exc:
         try:
+            try:
+                err_body = _read_body(exc)
+            except Exception:
+                err_body = ""
             return {
                 "status": int(getattr(exc, "code", 0) or 0),
-                "body": _read_body(exc),
+                "body": err_body,
                 "content_type": _content_type(getattr(exc, "headers", None)),
                 "error": None,
             }
@@ -292,9 +293,13 @@ def _http_request(
         if status is None:
             getcode = getattr(resp, "getcode", None)
             status = getcode() if callable(getcode) else 0
+        try:
+            body_text = _read_body(resp)
+        except Exception as exc:
+            return {"status": None, "body": "", "content_type": "", "error": f"response read failed: {exc}"[:200]}
         return {
             "status": int(status or 0),
-            "body": _read_body(resp),
+            "body": body_text,
             "content_type": _content_type(getattr(resp, "headers", None)),
             "error": None,
         }
@@ -1098,8 +1103,9 @@ def cmd_login(args) -> int:
         try:
             existing = _load_config_file(out_path)
             merged.update(existing)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"错误: 已有配置文件 {out_path} 无法解析（{exc}），拒绝覆盖。", file=sys.stderr)
+            return 1
     merged.update(channel)
     try:
         _write_config_file(out_path, merged)

@@ -193,10 +193,18 @@ async function main() {
 
   let merged = {}
   if (existsSync(args.out)) {
+    let existing
     try {
-      const existing = JSON.parse(readFileSync(args.out, "utf8"))
-      if (existing && typeof existing === "object" && !Array.isArray(existing)) merged = existing
-    } catch {}
+      existing = JSON.parse(readFileSync(args.out, "utf8"))
+    } catch {
+      console.error(`错误: 已有配置文件 ${args.out} 无法解析为合法 JSON，拒绝覆盖。`)
+      process.exit(1)
+    }
+    if (!existing || typeof existing !== "object" || Array.isArray(existing)) {
+      console.error(`错误: 已有配置文件 ${args.out} 顶层必须是 JSON 对象，拒绝覆盖。`)
+      process.exit(1)
+    }
+    merged = existing
   }
   merged = { ...merged, ...channel }
   try {

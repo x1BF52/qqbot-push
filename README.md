@@ -146,6 +146,7 @@ qqbot-push status     # 查看服务状态与监听地址
 qqbot-push log        # 查看最近 30 条日志
 qqbot-push restart    # 启动 / 重启服务
 qqbot-push token      # 查看已配置通道的 push_token（默认确认后显示）
+qqbot-push tls        # 配置或关闭 HTTPS（外置证书 / 一键自签证书）
 qqbot-push update     # 更新程序代码（保留配置）
 qqbot-push uninstall  # 卸载（非交互需加 -y；加 --purge 一并删除已知配置文件）
 ```
@@ -212,7 +213,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qqbot-push
 sudo journalctl -u qqbot-push -f
 ```
 
-> 默认仅监听 `127.0.0.1:7319`。如需跨机器调用，请通过 Caddy / Nginx / Cloudflare Tunnel 提供 HTTPS 反代。
+> 默认仅监听 `127.0.0.1:7319`。如需跨机器调用，可通过 Caddy / Nginx / Cloudflare Tunnel 提供 HTTPS 反代；也可在 `server.json` 中直接配置外置证书 `"tls": { "cert": "...", "key": "..." }`，或运行 `qqbot-push tls`（菜单 `9`）启用已有证书 / 一键生成自签证书。
 
 ### Alpine / OpenRC 部署
 

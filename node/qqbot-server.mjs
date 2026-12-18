@@ -6,6 +6,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto"
 import { readFileSync, realpathSync } from "node:fs"
 import { createServer } from "node:http"
+import { createServer as createHttpsServer } from "node:https"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { sendQqBot, usable } from "./qqbot.mjs"
@@ -17,7 +18,7 @@ export const DEFAULT_MAX_INFLIGHT = 20
 export const DEFAULT_SEND_TIMEOUT_MS = 15_000
 export const DEFAULT_RATE_PER_MINUTE = 20
 export const DEFAULT_RATE_BURST = 5
-const SERVER_VERSION = "0.2.3"
+const SERVER_VERSION = "0.3.0"
 
 function sha256Buf(text) {
   return createHash("sha256").update(String(text), "utf8").digest()
@@ -138,6 +139,26 @@ export function loadServerConfig(filePath, env = process.env) {
 
   if (channels.size === 0) throw new Error("at least one channel must be configured")
 
+  let tls = null
+  if (raw.tls != null) {
+    if (typeof raw.tls !== "object" || Array.isArray(raw.tls)) {
+      throw new Error("config.tls must be a JSON object")
+    }
+    const certPath = typeof raw.tls.cert === "string" ? raw.tls.cert.trim() : ""
+    const keyPath = typeof raw.tls.key === "string" ? raw.tls.key.trim() : ""
+    if (!certPath || !keyPath) {
+      throw new Error("config.tls requires both cert and key string paths")
+    }
+    try {
+      tls = {
+        cert: readFileSync(certPath),
+        key: readFileSync(keyPath),
+      }
+    } catch {
+      throw new Error("failed to read tls cert or key file")
+    }
+  }
+
   return {
     listen: String(raw.listen ?? DEFAULT_LISTEN),
     defaultChannel,
@@ -145,6 +166,7 @@ export function loadServerConfig(filePath, env = process.env) {
     maxMessageChars: positiveInt(raw.max_message_chars ?? raw.maxMessageChars, DEFAULT_MAX_MESSAGE_CHARS),
     maxInflight: positiveInt(raw.max_inflight ?? raw.maxInflight, DEFAULT_MAX_INFLIGHT),
     sendTimeoutMs: positiveInt(raw.send_timeout_ms ?? raw.sendTimeoutMs, DEFAULT_SEND_TIMEOUT_MS),
+    tls,
     channels,
   }
 }
@@ -309,7 +331,7 @@ export function createWebhookServer(config, deps = {}) {
     logFn(JSON.stringify(entry))
   }
 
-  const server = createServer(async (req, res) => {
+  const requestHandler = async (req, res) => {
     const startedAt = nowFn()
     const reqId = randomUUID().slice(0, 8)
     let urlObj
@@ -438,7 +460,11 @@ export function createWebhookServer(config, deps = {}) {
       activeControllers.delete(ac)
       inFlight--
     }
-  })
+  }
+
+  const server = config.tls
+    ? createHttpsServer({ cert: config.tls.cert, key: config.tls.key, minVersion: "TLSv1.2" }, requestHandler)
+    : createServer(requestHandler)
 
   server.headersTimeout = 10_000
   server.requestTimeout = Math.max(20_000, config.sendTimeoutMs + 5_000)
@@ -545,9 +571,10 @@ async function main() {
   process.on("SIGINT", () => handleSignal("SIGINT"))
   process.on("SIGTERM", () => handleSignal("SIGTERM"))
 
+  const scheme = config.tls ? "https" : "http"
   server.listen(addr.port, addr.host, () => {
     console.error(
-      `qqbot-server ${SERVER_VERSION} listening on http://${addr.host}:${addr.port} (${config.channels.size} channel(s))`,
+      `qqbot-server ${SERVER_VERSION} listening on ${scheme}://${addr.host}:${addr.port} (${config.channels.size} channel(s))`,
     )
   })
 }

@@ -374,6 +374,16 @@ class QQPushTests(unittest.TestCase):
         self.assertFalse(res2["ok"])
         self.assertIn("boom", res2["error"])
 
+    def test_http_200_read_error_is_not_treated_as_success(self):
+        class BrokenReadResp(FakeResponse):
+            def read(self):
+                raise TimeoutError("socket read timed out")
+
+        opener = FakeOpener([token_response("tok"), BrokenReadResp("", status=200)])
+        res = qqbot_push.send_qq_bot(self.qq_cfg(markdown=False), "T", "B", opener=opener)
+        self.assertFalse(res["ok"])
+        self.assertIn("response read failed", res["error"])
+
     def test_qq_bot_message_dict_camelcase_and_wakeup(self):
         opener = FakeOpener([token_response("tok"), FakeResponse('{"code": 0}', status=200)])
         cfg = {"appId": "app1", "appSecret": "secret1", "openid": "u1", "markdown": False, "isWakeup": True}

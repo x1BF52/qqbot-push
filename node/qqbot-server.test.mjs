@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { request as httpRequest } from "node:http"
+import { request as httpsRequest } from "node:https"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -431,4 +432,101 @@ test("CLI rejects missing --config and unknown flags", () => {
     }
     assert.equal(status, 2, `args ${args.join(" ")} should exit 2`)
   }
+})
+
+test("TLS config validation rejects invalid or missing cert/key files", () => {
+  assert.throws(
+    () => loadServerConfig(makeTempConfig({ tls: "bad", channels: { default: { ...validQq, push_token: tokDefault } } })),
+    /config\.tls must be a JSON object/,
+  )
+  assert.throws(
+    () => loadServerConfig(makeTempConfig({ tls: { cert: "/tmp/nope" }, channels: { default: { ...validQq, push_token: tokDefault } } })),
+    /requires both cert and key/,
+  )
+  assert.throws(
+    () =>
+      loadServerConfig(
+        makeTempConfig({
+          tls: { cert: "/tmp/nonexistent-cert.pem", key: "/tmp/nonexistent-key.pem" },
+          channels: { default: { ...validQq, push_token: tokDefault } },
+        }),
+      ),
+    /failed to read tls cert or key/,
+  )
+})
+
+test("HTTPS server serves /health and /push when tls cert/key provided", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "qqbot-tls-"))
+  tempDirs.push(dir)
+  const cert = join(dir, "cert.pem")
+  const key = join(dir, "key.pem")
+  try {
+    execFileSync(
+      "openssl",
+      [
+        "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-days", "1", "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+        "-keyout", key, "-out", cert,
+      ],
+      { stdio: "pipe" },
+    )
+  } catch (e) {
+    if (e?.code === "ENOENT") {
+      t.skip("openssl not available")
+      return
+    }
+    throw e
+  }
+
+  const cfg = loadServerConfig(
+    makeTempConfig({
+      tls: { cert, key },
+      channels: { default: { ...validQq, push_token: tokDefault } },
+    }),
+  )
+  const { port } = await startServer(cfg, { sendFn: async () => ({ ok: true, status: 200 }) })
+
+  const ca = cfg.tls.cert
+  const res = await new Promise((resolveRes, rejectRes) => {
+    const req = httpsRequest(
+      { host: "127.0.0.1", port, path: "/health", method: "GET", ca },
+      (r) => {
+        let data = ""
+        r.on("data", (c) => (data += c))
+        r.on("end", () => resolveRes({ status: r.statusCode, body: data }))
+      },
+    )
+    req.on("error", rejectRes)
+    req.end()
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.body, '{"ok":true}')
+
+  const pushRes = await new Promise((resolveRes, rejectRes) => {
+    const payload = JSON.stringify({ title: "TLS", body: "Hello" })
+    const req = httpsRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/push",
+        method: "POST",
+        ca,
+        headers: {
+          authorization: `Bearer ${tokDefault}`,
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload),
+        },
+      },
+      (r) => {
+        let data = ""
+        r.on("data", (c) => (data += c))
+        r.on("end", () => resolveRes({ status: r.statusCode, body: data }))
+      },
+    )
+    req.on("error", rejectRes)
+    req.end(payload)
+  })
+  assert.equal(pushRes.status, 200)
+  assert.equal(pushRes.body, '{"ok":true}')
 })

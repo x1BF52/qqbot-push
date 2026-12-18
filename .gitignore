@@ -6,5 +6,8 @@ venv/
 node_modules/
 qqbot.json
 server.json
+selfsigned.crt
+selfsigned.key
+*.key
 *.tmp
 .DS_Store
