@@ -1,0 +1,9 @@
+{
+  "app_id": "1900000001",
+  "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  "scene": "c2c",
+  "target": "F61A60AB1B675A49ECF130A9E4AC124D",
+  "markdown": true,
+  "sanitize_urls": true,
+  "sandbox": false
+}
