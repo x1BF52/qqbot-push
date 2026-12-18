@@ -23,16 +23,19 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 QQ_TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 QQ_TOKEN_HOSTS = {"api.bot.qq.com", "bots.qq.com"}
+QQ_API_HOSTS = {"api.bot.qq.com", "sandbox.api.sgroup.qq.com"}
+QQ_BIND_HOSTS = {"q.qq.com"}
 QQ_API_BASE = "https://api.bot.qq.com"
 QQ_SANDBOX_BASE = "https://sandbox.api.sgroup.qq.com"
 QQ_AUTH_CODES = {11244, 11281, 11282}
@@ -43,9 +46,22 @@ QQ_TIMEOUT = 10
 QQ_URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>()]+", re.IGNORECASE)
 MARKDOWN_BLOCK_RE = re.compile(r"^\s*(?:```|~~~|#|>|[-*+]\s|\d+\.\s|\|)", re.MULTILINE)
 
+
+class _InFlightToken:
+    __slots__ = ("event", "result", "refresh", "gen")
+
+    def __init__(self, *, refresh: bool, gen: int) -> None:
+        self.event = threading.Event()
+        self.result: dict | None = None
+        self.refresh = refresh
+        self.gen = gen
+
+
 _qq_lock = threading.Lock()
 _qq_tokens: dict[str, tuple[str, float, float, int]] = {}
+_qq_inflight: dict[str, _InFlightToken] = {}
 _qq_gen = 0
+_qq_reset_epoch = 0
 
 
 # ---------------------------------------------------------------------------
@@ -58,11 +74,8 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
 
-def _direct_opener(allow_redirect: bool = False):
-    handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
-    if not allow_redirect:
-        handlers.append(_NoRedirectHandler())
-    return urllib.request.build_opener(*handlers)
+def _direct_opener():
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 def is_valid_https_url(raw: str) -> bool:
@@ -143,6 +156,10 @@ def resolve_config(cfg: dict) -> dict:
     return {"app_id": app_id, "app_secret": app_secret, "scene": scene, "target": target}
 
 
+def _strip_single_trailing_dot(host: str) -> str:
+    return host[:-1] if host.endswith(".") else host
+
+
 def _resolve_token_url(raw: str) -> tuple[str, str]:
     text = str(raw or "").strip()
     if not text:
@@ -150,12 +167,36 @@ def _resolve_token_url(raw: str) -> tuple[str, str]:
     if not is_valid_https_url(text):
         return "", "invalid HTTPS URL"
     try:
-        host = (urllib.parse.urlsplit(text).hostname or "").rstrip(".").lower()
+        host = _strip_single_trailing_dot((urllib.parse.urlsplit(text).hostname or "").lower())
     except Exception:
         return "", "invalid HTTPS URL"
     if host not in QQ_TOKEN_HOSTS:
         return "", "invalid token_url host"
     return text.rstrip("/"), ""
+
+
+def _resolve_api_base(cfg: dict) -> tuple[str, str]:
+    server = str(_pick(cfg, "server", default="") or "").strip()
+    if not server:
+        sandbox = _truthy(_pick(cfg, "sandbox", default=False), False)
+        return (QQ_SANDBOX_BASE if sandbox else QQ_API_BASE), ""
+    if not is_valid_https_url(server):
+        return "", "invalid HTTPS URL"
+    try:
+        host = _strip_single_trailing_dot((urllib.parse.urlsplit(server).hostname or "").lower())
+    except Exception:
+        return "", "invalid HTTPS URL"
+    allow_custom = _truthy(_pick(cfg, "allow_custom_server", "allowCustomServer", default=False), False)
+    if host not in QQ_API_HOSTS and not allow_custom:
+        return "", "invalid server host"
+    return server.rstrip("/"), ""
+
+
+def _resolve_bind_host(raw: str | None) -> str:
+    host = _strip_single_trailing_dot(str(raw or "").strip().lower()) or "q.qq.com"
+    if host not in QQ_BIND_HOSTS:
+        raise ValueError("invalid bind host")
+    return host
 
 
 def sanitize_qq_urls(text: str) -> str:
@@ -227,9 +268,8 @@ def _http_request(
     *,
     opener: object | None = None,
     timeout: int = QQ_TIMEOUT,
-    allow_redirect: bool = False,
 ) -> dict:
-    op = opener if opener is not None else _direct_opener(allow_redirect=allow_redirect)
+    op = opener if opener is not None else _direct_opener()
     try:
         resp = op.open(req, timeout=timeout)  # type: ignore[attr-defined]
     except urllib.error.HTTPError as exc:
@@ -280,7 +320,7 @@ def _post_json_raw(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
-    res = _http_request(req, opener=opener, timeout=timeout, allow_redirect=False)
+    res = _http_request(req, opener=opener, timeout=timeout)
     status = res.get("status")
     if status is None:
         return {
@@ -328,10 +368,12 @@ def _code_to_int(code: object) -> int | None:
 
 
 def reset_qq_cache() -> None:
-    global _qq_gen
+    global _qq_gen, _qq_reset_epoch
     with _qq_lock:
         _qq_tokens.clear()
+        _qq_inflight.clear()
         _qq_gen += 1
+        _qq_reset_epoch += 1
 
 
 reset_token_cache = reset_qq_cache
@@ -353,6 +395,8 @@ def qq_access_token(cfg: dict, failed_token: str | None = None, *, opener: objec
     now = time.time()
 
     global _qq_gen
+    wait_entry: _InFlightToken | None = None
+    entry: _InFlightToken | None = None
     with _qq_lock:
         cached = _qq_tokens.get(cache_key)
         if failed_token:
@@ -364,60 +408,89 @@ def qq_access_token(cfg: dict, failed_token: str | None = None, *, opener: objec
                 return {"ok": True, "token": cached[0]}
             if cached:
                 _qq_tokens.pop(cache_key, None)
-        _qq_gen += 1
-        gen = _qq_gen
 
-    res = _post_json_raw(
-        token_url,
-        {"appId": app_id, "clientSecret": app_secret},
-        opener=opener,
-    )
-    status = res.get("status")
-    if status is None:
-        return {"ok": False, "error": res.get("error") or "failed to get QQ access_token"}
-    if not res.get("parsed"):
-        return {"ok": False, "status": status, "error": "invalid json response"}
-    data = res.get("data")
-    if not isinstance(data, dict):
-        data = {}
-    raw_token = data.get("access_token")
-    token = raw_token.strip() if isinstance(raw_token, str) else ""
-    if not (200 <= status < 300) or not token:
-        message = None
-        for key in ("message", "msg"):
-            value = data.get(key)
-            if value not in (None, ""):
-                message = str(value)
-                break
-        if not message:
-            message = "failed to get QQ access_token" if 200 <= status < 300 else f"HTTP {status}"
-        return {"ok": False, "status": status, "error": message[:200]}
-
-    raw_ttl = data.get("expires_in")
-    try:
-        if raw_ttl is None or raw_ttl == "":
-            ttl = 7200
+        existing = _qq_inflight.get(cache_key)
+        if existing is not None and (not failed_token or existing.refresh):
+            wait_entry = existing
         else:
-            ttl = int(float(raw_ttl)) or 7200
-    except (TypeError, ValueError):
-        ttl = 7200
-    ttl = max(10, ttl)
-    expires_at = time.time() + ttl
-    refresh_at = expires_at - min(60.0, ttl / 2.0)
+            _qq_gen += 1
+            gen = _qq_gen
+            reset_epoch = _qq_reset_epoch
+            entry = _InFlightToken(refresh=bool(failed_token), gen=gen)
+            _qq_inflight[cache_key] = entry
 
-    with _qq_lock:
-        prev = _qq_tokens.get(cache_key)
-        if prev is None or prev[3] <= gen:
-            _qq_tokens.pop(cache_key, None)
-            _qq_tokens[cache_key] = (token, expires_at, refresh_at, gen)
-        if len(_qq_tokens) > 50:
-            t_now = time.time()
-            for key in [k for k, v in _qq_tokens.items() if v[1] <= t_now]:
-                _qq_tokens.pop(key, None)
-            while len(_qq_tokens) > 50:
-                oldest = next(iter(_qq_tokens))
-                _qq_tokens.pop(oldest, None)
-    return {"ok": True, "token": token}
+    if wait_entry is not None:
+        wait_entry.event.wait()
+        return dict(wait_entry.result) if isinstance(wait_entry.result, dict) else {
+            "ok": False,
+            "error": "failed to get QQ access_token",
+        }
+
+    assert entry is not None
+    result: dict = {"ok": False, "error": "failed to get QQ access_token"}
+    try:
+        res = _post_json_raw(
+            token_url,
+            {"appId": app_id, "clientSecret": app_secret},
+            opener=opener,
+        )
+        status = res.get("status")
+        if status is None:
+            result = {"ok": False, "error": res.get("error") or "failed to get QQ access_token"}
+            return dict(result)
+        if not res.get("parsed"):
+            result = {"ok": False, "status": status, "error": "invalid json response"}
+            return dict(result)
+        data = res.get("data")
+        if not isinstance(data, dict):
+            data = {}
+        raw_token = data.get("access_token")
+        token = raw_token.strip() if isinstance(raw_token, str) else ""
+        if not (200 <= status < 300) or not token:
+            message = None
+            for key in ("message", "msg"):
+                value = data.get(key)
+                if value not in (None, ""):
+                    message = str(value)
+                    break
+            if not message:
+                message = "failed to get QQ access_token" if 200 <= status < 300 else f"HTTP {status}"
+            result = {"ok": False, "status": status, "error": message[:200]}
+            return dict(result)
+
+        raw_ttl = data.get("expires_in")
+        try:
+            if raw_ttl is None or raw_ttl == "":
+                ttl = 7200
+            else:
+                ttl = int(float(raw_ttl)) or 7200
+        except (TypeError, ValueError):
+            ttl = 7200
+        ttl = max(10, ttl)
+        expires_at = time.time() + ttl
+        refresh_at = expires_at - min(60.0, ttl / 2.0)
+
+        with _qq_lock:
+            if _qq_reset_epoch == reset_epoch:
+                prev = _qq_tokens.get(cache_key)
+                if prev is None or prev[3] <= gen:
+                    _qq_tokens.pop(cache_key, None)
+                    _qq_tokens[cache_key] = (token, expires_at, refresh_at, gen)
+                if len(_qq_tokens) > 50:
+                    t_now = time.time()
+                    for key in [k for k, v in _qq_tokens.items() if v[1] <= t_now]:
+                        _qq_tokens.pop(key, None)
+                    while len(_qq_tokens) > 50:
+                        oldest = next(iter(_qq_tokens))
+                        _qq_tokens.pop(oldest, None)
+        result = {"ok": True, "token": token}
+        return dict(result)
+    finally:
+        entry.result = result
+        with _qq_lock:
+            if _qq_inflight.get(cache_key) is entry:
+                _qq_inflight.pop(cache_key, None)
+        entry.event.set()
 
 
 get_qq_access_token = qq_access_token
@@ -449,7 +522,7 @@ def _qq_post_message(
     code = None
     if isinstance(data, dict):
         for key in ("code", "errcode", "err_code", "StatusCode"):
-            if key in data and data[key] is not None:
+            if key in data and data[key] is not None and data[key] != "":
                 code = data[key]
                 break
     if code is None:
@@ -538,15 +611,13 @@ def send_qq_bot(
         _, token_error = _resolve_token_url(raw_token_url)
         if token_error:
             return {"ok": False, "error": token_error}
-    server = str(_pick(cfg, "server", default="") or "").strip()
-    if server and not is_valid_https_url(server):
-        return {"ok": False, "error": "invalid HTTPS URL"}
+    base, base_error = _resolve_api_base(cfg)
+    if base_error:
+        return {"ok": False, "error": base_error}
 
-    sandbox = _truthy(_pick(cfg, "sandbox", default=False), False)
     markdown = _truthy(_pick(cfg, "markdown", default=True), True)
     sanitize_urls = _truthy(_pick(cfg, "sanitize_urls", "sanitizeUrls", default=True), True)
     is_wakeup = _truthy(_pick(cfg, "is_wakeup", "isWakeup", default=False), False)
-    base = (server or (QQ_SANDBOX_BASE if sandbox else QQ_API_BASE)).rstrip("/")
     encoded_target = urllib.parse.quote(target, safe="")
     if scene == "group":
         path = f"/v2/groups/{encoded_target}/messages"
@@ -558,7 +629,7 @@ def send_qq_bot(
         path = f"/v2/users/{encoded_target}/messages"
 
     is_v2 = scene in ("c2c", "group")
-    raw_text = f"{title}\n{body}" if body else title
+    raw_text = f"{title}\n{body}" if (title and body) else (title or body)
     plain_text = sanitize_qq_urls(raw_text) if (is_v2 and sanitize_urls) else raw_text
     use_markdown = is_v2 and markdown
     wakeup = {"is_wakeup": True} if (scene == "c2c" and is_wakeup) else {}
@@ -665,9 +736,10 @@ def decrypt_secret(encrypted_b64: str, key_b64: str) -> str:
 
 
 def build_connect_url(task_id: str, source: str = "", host: str = "q.qq.com") -> str:
+    safe_host = _resolve_bind_host(host)
     task = urllib.parse.quote(str(task_id), safe="")
     src = urllib.parse.quote(str(source), safe="")
-    return f"https://{host}/qqbot/openclaw/connect.html?task_id={task}&source={src}&_wv=2"
+    return f"https://{safe_host}/qqbot/openclaw/connect.html?task_id={task}&source={src}&_wv=2"
 
 
 def _post_json(url: str, payload: dict, *, timeout: int = QQ_TIMEOUT, opener: object | None = None) -> dict:
@@ -678,7 +750,7 @@ def _post_json(url: str, payload: dict, *, timeout: int = QQ_TIMEOUT, opener: ob
         headers={"Content-Type": "application/json", "Accept": "application/json"},
         method="POST",
     )
-    op = opener if opener is not None else _direct_opener(False)
+    op = opener if opener is not None else _direct_opener()
     try:
         resp = op.open(req, timeout=timeout)  # type: ignore[attr-defined]
     except urllib.error.HTTPError as exc:
@@ -715,10 +787,14 @@ def _post_json(url: str, payload: dict, *, timeout: int = QQ_TIMEOUT, opener: ob
 def _check_retcode(data: object, default_msg: str) -> dict:
     if not isinstance(data, dict):
         raise RuntimeError(default_msg)
-    try:
-        ok_code = int(data.get("retcode")) == 0
-    except (TypeError, ValueError):
+    raw_code = data.get("retcode")
+    if isinstance(raw_code, bool):
         ok_code = False
+    else:
+        try:
+            ok_code = int(raw_code) == 0
+        except (TypeError, ValueError):
+            ok_code = False
     if not ok_code:
         raise RuntimeError(str(data.get("msg") or default_msg))
     payload = data.get("data")
@@ -727,12 +803,13 @@ def _check_retcode(data: object, default_msg: str) -> dict:
 
 def create_bind_task(
     host: str = "q.qq.com",
-    timeout: int = QQ_TIMEOUT,
+    timeout: float = QQ_TIMEOUT,
     opener: object | None = None,
 ) -> tuple[str, str]:
+    safe_host = _resolve_bind_host(host)
     key = generate_bind_key()
     data = _post_json(
-        f"https://{host}/lite/create_bind_task",
+        f"https://{safe_host}/lite/create_bind_task",
         {"key": key},
         timeout=timeout,
         opener=opener,
@@ -747,21 +824,25 @@ def create_bind_task(
 def poll_bind_result(
     task_id: str,
     host: str = "q.qq.com",
-    timeout: int = QQ_TIMEOUT,
+    timeout: float = QQ_TIMEOUT,
     opener: object | None = None,
 ) -> dict:
+    safe_host = _resolve_bind_host(host)
     data = _post_json(
-        f"https://{host}/lite/poll_bind_result",
+        f"https://{safe_host}/lite/poll_bind_result",
         {"task_id": task_id},
         timeout=timeout,
         opener=opener,
     )
     payload = _check_retcode(data, "poll_bind_result failed")
     status_raw = payload.get("status", BIND_NONE)
-    try:
-        status = int(status_raw)
-    except (TypeError, ValueError):
+    if isinstance(status_raw, bool):
         status = BIND_NONE
+    else:
+        try:
+            status = int(status_raw)
+        except (TypeError, ValueError):
+            status = BIND_NONE
     return {
         "status": status,
         "bot_app_id": str(payload.get("bot_appid") or ""),
@@ -812,40 +893,62 @@ def qr_connect(
     max_consecutive_errors: int = 10,
     max_expired_refreshes: int = 5,
     host: str = "q.qq.com",
-    timeout: int = QQ_TIMEOUT,
+    timeout: float = QQ_TIMEOUT,
     opener: object | None = None,
     sleep_fn=time.sleep,
     max_wait_seconds: float | None = None,
     clock_fn=time.monotonic,
 ) -> dict:
     """Run the QR bind flow until completed, returning {app_id, app_secret, user_openid}."""
+    safe_host = _resolve_bind_host(host)
+    if max_wait_seconds is not None and max_wait_seconds < 0:
+        raise ValueError("max_wait_seconds must be >= 0")
+    effective_wait = max_wait_seconds if (max_wait_seconds is not None and max_wait_seconds > 0) else None
     started_at = clock_fn()
     expired_count = 0
     consecutive_errors = 0
 
-    def check_deadline() -> None:
-        if max_wait_seconds is not None and clock_fn() - started_at >= max_wait_seconds:
+    def remaining_seconds() -> float | None:
+        if effective_wait is None:
+            return None
+        left = effective_wait - (clock_fn() - started_at)
+        if left <= 0:
             raise TimeoutError("QR bind timed out")
+        return left
+
+    def next_timeout() -> float:
+        left = remaining_seconds()
+        return float(timeout) if left is None else max(0.05, min(float(timeout), left))
+
+    def sleep_bounded(delay: float) -> None:
+        left = remaining_seconds()
+        actual = delay if left is None else min(delay, left)
+        if actual <= 0:
+            raise TimeoutError("QR bind timed out")
+        sleep_fn(actual)
+        remaining_seconds()
 
     while True:
-        check_deadline()
-        task_id, key = create_bind_task(host=host, timeout=timeout, opener=opener)
-        url = build_connect_url(task_id, "", host)
+        task_id, key = create_bind_task(host=safe_host, timeout=next_timeout(), opener=opener)
+        url = build_connect_url(task_id, "", safe_host)
         _call_on_url(on_url, url, task_id)
         while True:
-            check_deadline()
             try:
-                res = poll_bind_result(task_id, host=host, timeout=timeout, opener=opener)
+                res = poll_bind_result(task_id, host=safe_host, timeout=next_timeout(), opener=opener)
                 consecutive_errors = 0
             except KeyboardInterrupt:
                 raise
+            except TimeoutError:
+                raise
             except Exception as exc:
+                if effective_wait is not None and clock_fn() - started_at >= effective_wait:
+                    raise TimeoutError("QR bind timed out") from exc
                 consecutive_errors += 1
                 _call_on_error(on_error, exc, consecutive_errors)
                 if consecutive_errors >= max_consecutive_errors:
                     raise
                 delay = min(poll_interval * (2 ** (consecutive_errors - 1)), max_poll_interval)
-                sleep_fn(delay)
+                sleep_bounded(delay)
                 continue
             if res["status"] == BIND_COMPLETED:
                 app_secret = decrypt_secret(res["bot_encrypt_secret"], key)
@@ -861,7 +964,7 @@ def qr_connect(
                 if on_expired is not None:
                     on_expired()
                 break
-            sleep_fn(poll_interval)
+            sleep_bounded(poll_interval)
 
 
 # ---------------------------------------------------------------------------
@@ -892,23 +995,39 @@ def _load_config_file(path: str) -> dict:
 
 
 def _write_config_file(path: str, data: dict) -> None:
-    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    target_dir = os.path.dirname(os.path.abspath(path))
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    abs_path = os.path.abspath(path)
+    target_dir = os.path.dirname(abs_path)
     os.makedirs(target_dir, exist_ok=True)
-    tmp_path = f"{path}.tmp"
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd, tmp_path = tempfile.mkstemp(prefix=".qqbot.", suffix=".tmp", dir=target_dir)
+    fd_owned = True
     try:
-        os.write(fd, payload.encode("utf-8"))
-    finally:
-        os.close(fd)
-    try:
-        os.chmod(tmp_path, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp_path, path)
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
+            fh.write(payload)
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def cmd_login(args) -> int:
+    if args.timeout < 0:
+        print(f"无效 --timeout: {args.timeout}（必须是非负整数）", file=sys.stderr)
+        return 2
     if not has_crypto():
         print("缺少 cryptography 依赖，无法解密绑定结果；请先执行: pip install cryptography", file=sys.stderr)
         return 1
@@ -944,7 +1063,7 @@ def cmd_login(args) -> int:
     channel = {
         "app_id": cred["app_id"],
         "app_secret": cred["app_secret"],
-        "scene": args.scene,
+        "scene": "c2c",
         "target": cred["user_openid"],
         "markdown": True,
         "sanitize_urls": True,
@@ -1024,10 +1143,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"qqbot_push {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_login = sub.add_parser("login", help="扫码绑定 QQ 官方机器人并保存配置")
+    p_login = sub.add_parser("login", help="扫码绑定 QQ 官方机器人并保存 c2c 配置")
     p_login.add_argument("--out", default="qqbot.json", help="配置输出路径（默认 qqbot.json）")
-    p_login.add_argument("--scene", default="c2c", choices=sorted(QQ_SCENES), help="默认场景（默认 c2c）")
-    p_login.add_argument("--host", default="q.qq.com", help="绑定接口域名（默认 q.qq.com）")
+    p_login.add_argument("--host", default="q.qq.com", help="绑定接口域名（默认 q.qq.com，仅允许官方域名）")
     p_login.add_argument("--timeout", type=int, default=300, help="最长等待秒数，0 表示不限制（默认 300）")
     p_login.add_argument("--no-test", dest="test", action="store_false", help="绑定后不发送测试消息")
     p_login.add_argument("--no-save", action="store_true", help="只打印配置，不写入文件")
@@ -1065,6 +1183,8 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "QQ_TOKEN_URL",
     "QQ_TOKEN_HOSTS",
+    "QQ_API_HOSTS",
+    "QQ_BIND_HOSTS",
     "QQ_API_BASE",
     "QQ_SANDBOX_BASE",
     "QQ_AUTH_CODES",

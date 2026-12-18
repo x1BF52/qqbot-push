@@ -8,6 +8,7 @@ import { createHash } from "node:crypto"
 
 export const QQ_TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 export const QQ_TOKEN_HOSTS = new Set(["api.bot.qq.com", "bots.qq.com"])
+export const QQ_API_HOSTS = new Set(["api.bot.qq.com", "sandbox.api.sgroup.qq.com"])
 export const QQ_API_BASE = "https://api.bot.qq.com"
 export const QQ_SANDBOX_BASE = "https://sandbox.api.sgroup.qq.com"
 export const QQ_AUTH_CODES = new Set([11244, 11281, 11282])
@@ -20,11 +21,13 @@ const qqTokens = new Map()
 // cacheKey -> { promise, refresh, gen }
 const qqInFlight = new Map()
 let qqGenCounter = 0
+let qqResetEpoch = 0
 
 export function resetQqCache() {
   qqTokens.clear()
   qqInFlight.clear()
-  qqGenCounter = 0
+  qqGenCounter++
+  qqResetEpoch++
 }
 export const resetChannels = resetQqCache
 
@@ -92,12 +95,29 @@ function resolveTokenUrl(raw) {
   return { url: text.replace(/\/+$/, ""), error: "" }
 }
 
+function resolveApiBase(c) {
+  const server = String(pick(c, "server") ?? "").trim()
+  if (!server) {
+    const sandbox = truthy(pick(c, "sandbox"), false)
+    return { url: sandbox ? QQ_SANDBOX_BASE : QQ_API_BASE, error: "" }
+  }
+  if (!isValidHttpsUrl(server)) return { url: "", error: "invalid HTTPS URL" }
+  let host = ""
+  try {
+    host = new URL(server).hostname.toLowerCase().replace(/\.$/, "")
+  } catch {
+    return { url: "", error: "invalid HTTPS URL" }
+  }
+  const allowCustom = truthy(pick(c, "allow_custom_server", "allowCustomServer"), false)
+  if (!QQ_API_HOSTS.has(host) && !allowCustom) return { url: "", error: "invalid server host" }
+  return { url: server.replace(/\/+$/, ""), error: "" }
+}
+
 export function usable(c) {
   if (!c || typeof c !== "object") return false
   const tokenUrl = String(pick(c, "token_url", "tokenUrl") ?? "").trim()
   if (tokenUrl && resolveTokenUrl(tokenUrl).error) return false
-  const server = String(pick(c, "server") ?? "").trim()
-  if (server && !isValidHttpsUrl(server)) return false
+  if (resolveApiBase(c).error) return false
   const { appId, appSecret, scene, target } = qqResolved(c)
   return !!appId && !!appSecret && !!target && QQ_SCENES.has(scene)
 }
@@ -173,7 +193,7 @@ function qqMessageResult(res, parsed) {
   const data = parsed.data
   const rawCode = data && typeof data === "object" ? (data.code ?? data.errcode ?? data.err_code ?? data.StatusCode) : undefined
   const hasCode = rawCode != null && rawCode !== ""
-  const numCode = hasCode ? Number(rawCode) : NaN
+  const numCode = hasCode && typeof rawCode !== "boolean" ? Number(rawCode) : NaN
   const codeOk = !hasCode || numCode === 0 || numCode === 200
   const okBody = !(data && typeof data === "object" && data.ok === false) && codeOk
   if (res.ok && okBody) return { ok: true, status }
@@ -210,6 +230,7 @@ export async function qqAccessToken(c, failedToken = null) {
     if (pending) return pending.promise
   }
   const gen = ++qqGenCounter
+  const resetEpoch = qqResetEpoch
   const entry = { promise: null, refresh: !!failedToken, gen }
   const job = (async () => {
     let res, parsed
@@ -231,15 +252,17 @@ export async function qqAccessToken(c, failedToken = null) {
     const ttl = Math.max(10, Number(data?.expires_in) || 7200)
     const exp = Date.now() + ttl * 1000
     const refreshAt = exp - Math.min(60_000, Math.floor((ttl * 1000) / 2))
-    const prev = qqTokens.get(cacheKey)
-    if (!prev || prev.gen <= gen) {
-      qqTokens.delete(cacheKey)
-      qqTokens.set(cacheKey, { token, expiresAt: exp, refreshAt, gen })
-    }
-    if (qqTokens.size > 50) {
-      const tNow = Date.now()
-      for (const [k, v] of qqTokens) if (v.expiresAt <= tNow) qqTokens.delete(k)
-      while (qqTokens.size > 50) qqTokens.delete(qqTokens.keys().next().value)
+    if (qqResetEpoch === resetEpoch) {
+      const prev = qqTokens.get(cacheKey)
+      if (!prev || prev.gen <= gen) {
+        qqTokens.delete(cacheKey)
+        qqTokens.set(cacheKey, { token, expiresAt: exp, refreshAt, gen })
+      }
+      if (qqTokens.size > 50) {
+        const tNow = Date.now()
+        for (const [k, v] of qqTokens) if (v.expiresAt <= tNow) qqTokens.delete(k)
+        while (qqTokens.size > 50) qqTokens.delete(qqTokens.keys().next().value)
+      }
     }
     return { ok: true, token }
   })().finally(() => {
@@ -286,20 +309,19 @@ async function _sendQqBot(c, message = {}) {
 
   const tokenUrlRes = resolveTokenUrl(pick(c, "token_url", "tokenUrl"))
   if (tokenUrlRes.error) return { ok: false, error: tokenUrlRes.error }
-  const server = String(pick(c, "server") ?? "").trim()
-  if (server && !isValidHttpsUrl(server)) return { ok: false, error: "invalid HTTPS URL" }
+  const apiBaseRes = resolveApiBase(c)
+  if (apiBaseRes.error) return { ok: false, error: apiBaseRes.error }
 
   const { appId, appSecret, scene, target } = qqResolved(c)
   if (!appId || !appSecret || !target || !QQ_SCENES.has(scene)) {
     return { ok: false, error: "channel not configured" }
   }
 
-  const sandbox = truthy(pick(c, "sandbox"), false)
   const markdownFlag = truthy(pick(c, "markdown"), true)
   const sanitizeUrls = truthy(pick(c, "sanitize_urls", "sanitizeUrls"), true)
   const isWakeup = truthy(pick(c, "is_wakeup", "isWakeup"), false)
 
-  const base = (server || (sandbox ? QQ_SANDBOX_BASE : QQ_API_BASE)).replace(/\/+$/, "")
+  const base = apiBaseRes.url
   const encodedTarget = encodeURIComponent(target)
   let path
   if (scene === "group") path = `/v2/groups/${encodedTarget}/messages`
@@ -308,7 +330,7 @@ async function _sendQqBot(c, message = {}) {
   else path = `/v2/users/${encodedTarget}/messages`
 
   const isV2 = scene === "c2c" || scene === "group"
-  const rawText = body ? `${title}\n${body}` : title
+  const rawText = title && body ? `${title}\n${body}` : title || body
   const plainText = isV2 && sanitizeUrls ? sanitizeQqUrls(rawText) : rawText
   const wakeup = scene === "c2c" && isWakeup ? { is_wakeup: true } : {}
   const useMarkdown = isV2 && markdownFlag

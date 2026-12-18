@@ -1,32 +1,47 @@
 #!/usr/bin/env node
 // One-click QQ Official Bot QR-code binding CLI (standalone, zero dependencies).
 // Usage:
-//   node qqbot-login.mjs [--out qqbot.json] [--scene c2c] [--timeout 300]
+//   node qqbot-login.mjs [--out qqbot.json] [--timeout 300]
 //                         [--no-test] [--no-save] [--show-secret]
 import { execFileSync } from "node:child_process"
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { randomBytes } from "node:crypto"
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
 import { qrConnect } from "./qqbot-qr.mjs"
 import { qrMatrix } from "./qr-matrix.mjs"
-import { QQ_SCENES, sendQqBot } from "./qqbot.mjs"
+import { sendQqBot } from "./qqbot.mjs"
+
+function requireValue(argv, i, flag) {
+  if (i + 1 >= argv.length) {
+    console.error(`缺少参数值: ${flag}`)
+    process.exit(2)
+  }
+  return argv[i + 1]
+}
 
 function parseArgs(argv) {
-  const args = { out: "qqbot.json", scene: "c2c", host: "q.qq.com", timeout: 300, save: true, test: true, showSecret: false }
+  const args = { out: "qqbot.json", host: "q.qq.com", timeout: 300, save: true, test: true, showSecret: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a === "--out" && argv[i + 1]) args.out = argv[++i]
-    else if (a === "--scene" && argv[i + 1]) args.scene = String(argv[++i]).toLowerCase()
-    else if (a === "--host" && argv[i + 1]) args.host = argv[++i]
-    else if (a === "--timeout" && argv[i + 1]) args.timeout = Math.max(0, Number(argv[++i]) || 0)
-    else if (a === "--no-save") args.save = false
+    if (a === "--out") args.out = requireValue(argv, i++, a)
+    else if (a === "--host") args.host = requireValue(argv, i++, a)
+    else if (a === "--timeout") {
+      const raw = requireValue(argv, i++, a).trim()
+      const n = Number(raw)
+      if (!raw || !Number.isFinite(n) || n < 0) {
+        console.error(`无效 --timeout: ${raw}（必须是非负数字）`)
+        process.exit(2)
+      }
+      args.timeout = n
+    } else if (a === "--no-save") args.save = false
     else if (a === "--no-test") args.test = false
     else if (a === "--show-secret") args.showSecret = true
     else if (a === "-h" || a === "--help") {
       console.log(
         [
           "Usage: node qqbot-login.mjs [options]",
-          "  --out <file>        Where to save the bound config JSON (default: qqbot.json)",
-          "  --scene <scene>     c2c (default) / group / channel / dms",
-          "  --host <host>       Bind API host (default: q.qq.com)",
+          "  --out <file>        Where to save the bound c2c config JSON (default: qqbot.json)",
+          "  --host <host>       Bind API host (default: q.qq.com; official hosts only)",
           "  --timeout <seconds> Max wait before giving up, 0 = no limit (default: 300)",
           "  --no-test           Skip sending a test push after binding",
           "  --no-save           Print config JSON instead of writing a file",
@@ -34,11 +49,10 @@ function parseArgs(argv) {
         ].join("\n"),
       )
       process.exit(0)
+    } else {
+      console.error(`未知参数: ${a}（使用 --help 查看用法）`)
+      process.exit(2)
     }
-  }
-  if (!QQ_SCENES.has(args.scene)) {
-    console.error(`无效场景: ${args.scene}（可选: c2c / group / channel / dms）`)
-    process.exit(2)
   }
   return args
 }
@@ -88,10 +102,22 @@ function errorHint(error) {
 
 function writeConfigFile(file, data) {
   const payload = JSON.stringify(data, null, 2) + "\n"
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, payload, { mode: 0o600 })
-  chmodSync(tmp, 0o600)
-  renameSync(tmp, file)
+  const abs = resolve(file)
+  const targetDir = dirname(abs)
+  mkdirSync(targetDir, { recursive: true })
+  const tmp = join(targetDir, `.qqbot.${process.pid}.${randomBytes(8).toString("hex")}.tmp`)
+  let created = false
+  try {
+    writeFileSync(tmp, payload, { mode: 0o600, flag: "wx" })
+    created = true
+    chmodSync(tmp, 0o600)
+    renameSync(tmp, abs)
+  } catch (e) {
+    if (created) {
+      try { unlinkSync(tmp) } catch {}
+    }
+    throw e
+  }
 }
 
 async function main() {
@@ -135,7 +161,7 @@ async function main() {
   const channel = {
     app_id: cred.appId,
     app_secret: cred.appSecret,
-    scene: args.scene,
+    scene: "c2c",
     target: cred.userOpenid,
     markdown: true,
     sanitize_urls: true,

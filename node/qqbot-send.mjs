@@ -7,13 +7,21 @@
 import { readFileSync } from "node:fs"
 import { sendQqBot } from "./qqbot.mjs"
 
+function requireValue(argv, i, flag) {
+  if (i + 1 >= argv.length) {
+    console.error(`缺少参数值: ${flag}`)
+    process.exit(2)
+  }
+  return argv[i + 1]
+}
+
 function parseArgs(argv) {
   const args = { config: "", title: null, body: null, test: false, json: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a === "--config" && argv[i + 1]) args.config = argv[++i]
-    else if (a === "--title" && argv[i + 1]) args.title = argv[++i]
-    else if (a === "--body" && argv[i + 1]) args.body = argv[++i]
+    if (a === "--config") args.config = requireValue(argv, i++, a)
+    else if (a === "--title") args.title = requireValue(argv, i++, a)
+    else if (a === "--body") args.body = requireValue(argv, i++, a)
     else if (a === "--test") args.test = true
     else if (a === "--json") args.json = true
     else if (a === "-h" || a === "--help") {
@@ -28,6 +36,9 @@ function parseArgs(argv) {
         ].join("\n"),
       )
       process.exit(0)
+    } else {
+      console.error(`未知参数: ${a}（使用 --help 查看用法）`)
+      process.exit(2)
     }
   }
   if (!args.config) {

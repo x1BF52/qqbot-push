@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -149,6 +150,7 @@ class QQPushTests(unittest.TestCase):
             ({"token_url": "https://evil.example/tok"}, "invalid token_url host"),
             ({"server": "http://api.bot.qq.com"}, "invalid HTTPS URL"),
             ({"server": "ftp://api.bot.qq.com"}, "invalid HTTPS URL"),
+            ({"server": "https://evil.example"}, "invalid server host"),
         ]
         for overrides, expected in cases:
             with self.subTest(overrides=overrides):
@@ -164,6 +166,56 @@ class QQPushTests(unittest.TestCase):
         self.assertFalse(direct["ok"])
         self.assertEqual(direct["error"], "invalid token_url host")
         self.assertEqual(opener.requests, [])
+
+        custom_opener = FakeOpener([token_response("tok"), FakeResponse('{"code": 0}', status=200)])
+        allowed = qqbot_push.send_qq_bot(
+            self.qq_cfg(server="https://proxy.example.com", allow_custom_server=True),
+            "T",
+            "B",
+            opener=custom_opener,
+        )
+        self.assertTrue(allowed["ok"], allowed)
+        self.assertEqual(custom_opener.requests[1].full_url, "https://proxy.example.com/v2/users/user1/messages")
+
+    def test_qq_access_token_single_flight_concurrent_fetch(self):
+        started = threading.Event()
+        release = threading.Event()
+        token_calls = 0
+        lock = threading.Lock()
+
+        class BlockingOpener:
+            def open(self, req, timeout=None):
+                nonlocal token_calls
+                with lock:
+                    token_calls += 1
+                started.set()
+                release.wait(timeout=2.0)
+                return token_response("shared-tok", 7200)
+
+        cfg = {"app_id": "app1", "app_secret": "secret1"}
+        opener = BlockingOpener()
+        results: list[dict] = []
+        errors: list[Exception] = []
+
+        def worker():
+            try:
+                results.append(qqbot_push.qq_access_token(cfg, opener=opener))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(5)]
+        for t in threads:
+            t.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        release.set()
+        for t in threads:
+            t.join(timeout=2.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(token_calls, 1)
+        self.assertEqual(len(results), 5)
+        for item in results:
+            self.assertEqual(item, {"ok": True, "token": "shared-tok"})
 
     def test_qq_access_token_fetches_and_caches(self):
         cfg = {"app_id": "app1", "app_secret": "secret1"}
@@ -334,14 +386,20 @@ class QQPushTests(unittest.TestCase):
 
 
 class QrTests(unittest.TestCase):
-    def test_build_connect_url_encodes_params(self):
+    def test_build_connect_url_encodes_params_and_validates_host(self):
         url = qqbot_push.build_connect_url("task/1 &x", "src a&b", host="q.qq.com")
         self.assertEqual(
             url,
             "https://q.qq.com/qqbot/openclaw/connect.html?task_id=task%2F1%20%26x&source=src%20a%26b&_wv=2",
         )
-        url2 = qqbot_push.build_connect_url("t1", host="example.com")
-        self.assertEqual(url2, "https://example.com/qqbot/openclaw/connect.html?task_id=t1&source=&_wv=2")
+        with self.assertRaises(ValueError):
+            qqbot_push.build_connect_url("t1", host="example.com")
+        with self.assertRaises(ValueError):
+            qqbot_push.create_bind_task(host="evil.example")
+        with self.assertRaises(ValueError):
+            qqbot_push.poll_bind_result("t1", host="evil.example")
+        with self.assertRaises(ValueError):
+            qqbot_push.qr_connect(host="evil.example")
 
     @unittest.skipUnless(qqbot_push.has_crypto(), "cryptography is not installed")
     def test_decrypt_secret_aes_gcm_roundtrip(self):
@@ -454,19 +512,62 @@ class QrTests(unittest.TestCase):
         self.assertEqual(m_poll.call_count, 3)
         self.assertEqual(len(expired_calls), 2)
 
-    def test_qr_connect_enforces_max_wait_seconds(self):
-        clock = iter([0.0, 0.0, 100.0])
-        with mock.patch.object(qqbot_push, "create_bind_task", return_value=("t1", "k1")), mock.patch.object(
-            qqbot_push,
-            "poll_bind_result",
-            return_value={"status": qqbot_push.BIND_PENDING, "bot_app_id": "", "bot_encrypt_secret": "", "user_openid": ""},
+    def test_qr_connect_enforces_max_wait_seconds_and_clamps_sleep_and_timeout(self):
+        now = [0.0]
+        timeouts: list[float] = []
+        sleeps: list[float] = []
+
+        def fake_clock():
+            return now[0]
+
+        def fake_sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        def fake_create(**kwargs):
+            timeouts.append(kwargs["timeout"])
+            now[0] += 1.0
+            return ("t1", "k1")
+
+        def fake_poll(task_id, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            now[0] += 7.5
+            return {"status": qqbot_push.BIND_PENDING, "bot_app_id": "", "bot_encrypt_secret": "", "user_openid": ""}
+
+        with mock.patch.object(qqbot_push, "create_bind_task", side_effect=fake_create), mock.patch.object(
+            qqbot_push, "poll_bind_result", side_effect=fake_poll
         ):
             with self.assertRaises(TimeoutError):
                 qqbot_push.qr_connect(
-                    sleep_fn=lambda seconds: None,
+                    poll_interval=5.0,
+                    timeout=10.0,
+                    sleep_fn=fake_sleep,
                     max_wait_seconds=10.0,
-                    clock_fn=lambda: next(clock),
+                    clock_fn=fake_clock,
                 )
+        self.assertEqual(timeouts, [10.0, 9.0])
+        self.assertEqual(sleeps, [1.5])
+
+    def test_qr_connect_max_wait_zero_means_unlimited_and_negative_raises(self):
+        with self.assertRaises(ValueError):
+            qqbot_push.qr_connect(max_wait_seconds=-1)
+        with mock.patch.object(qqbot_push, "create_bind_task", return_value=("t1", "k1")), mock.patch.object(
+            qqbot_push,
+            "poll_bind_result",
+            return_value={
+                "status": qqbot_push.BIND_COMPLETED,
+                "bot_app_id": "app1",
+                "bot_encrypt_secret": "enc1",
+                "user_openid": "u1",
+            },
+        ), mock.patch.object(qqbot_push, "decrypt_secret", return_value="sec1"):
+            res = qqbot_push.qr_connect(max_wait_seconds=0)
+        self.assertEqual(res, {"app_id": "app1", "app_secret": "sec1", "user_openid": "u1"})
+
+    def test_check_retcode_rejects_bool_false(self):
+        opener = FakeOpener([FakeResponse('{"retcode": false, "data": {"task_id": "t1"}}', status=200)])
+        with self.assertRaises(RuntimeError):
+            qqbot_push.create_bind_task(opener=opener)
 
 
 class CliTests(unittest.TestCase):
@@ -491,10 +592,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("topsecret", buf.getvalue())
 
-    def test_cli_login_saves_config_file_with_0600(self):
+    def test_cli_login_saves_config_file_with_0600_and_ignores_predictable_tmp_symlink(self):
         cred = {"app_id": "app1", "app_secret": "topsecret", "user_openid": "u1"}
         with tempfile.TemporaryDirectory() as tmp:
-            out_path = os.path.join(tmp, "qqbot.json")
+            nested = os.path.join(tmp, "sub", "dir")
+            out_path = os.path.join(nested, "qqbot.json")
+            os.makedirs(nested, exist_ok=True)
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("untouched")
+            os.symlink(victim, f"{out_path}.tmp")
             with mock.patch.object(qqbot_push, "has_crypto", return_value=True), mock.patch.object(
                 qqbot_push, "qr_connect", return_value=cred
             ), mock.patch.object(qqbot_push, "send_qq_bot", return_value={"ok": True, "status": 200}), redirect_stdout(
@@ -505,8 +612,11 @@ class CliTests(unittest.TestCase):
             with open(out_path, "r", encoding="utf-8") as fh:
                 saved = json.load(fh)
             self.assertEqual(saved["app_id"], "app1")
+            self.assertEqual(saved["scene"], "c2c")
             self.assertEqual(saved["target"], "u1")
             self.assertEqual(os.stat(out_path).st_mode & 0o777, 0o600)
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "untouched")
 
     def test_cli_send_and_test_from_config(self):
         with tempfile.TemporaryDirectory() as tmp:

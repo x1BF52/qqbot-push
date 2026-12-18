@@ -1,7 +1,10 @@
 // Node built-in test runner: node --test (Node >= 20)
 import { afterEach, beforeEach, test } from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import { createCipheriv, randomBytes } from "node:crypto"
+import { dirname } from "node:path"
+import { fileURLToPath } from "node:url"
 import {
   QQ_TOKEN_URL,
   formatQqMarkdown,
@@ -14,7 +17,15 @@ import {
   sendQqBot,
   usable,
 } from "./qqbot.mjs"
-import { BindStatus, buildConnectUrl, decryptSecret, generateBindKey, qrConnect } from "./qqbot-qr.mjs"
+import {
+  BindStatus,
+  buildConnectUrl,
+  createBindTask,
+  decryptSecret,
+  generateBindKey,
+  pollBindResult,
+  qrConnect,
+} from "./qqbot-qr.mjs"
 import { qrMatrix } from "./qr-matrix.mjs"
 
 const realFetch = globalThis.fetch
@@ -465,11 +476,12 @@ test("qr helpers: generateBindKey, buildConnectUrl, decryptSecret validation", (
   assert.throws(() => decryptSecret(Buffer.alloc(28).toString("base64"), key), /too short/)
 })
 
-test("qrMatrix generates valid square finder-patterned QR matrix for QQ bind URL", () => {
+test("qrMatrix generates valid square finder-patterned QR matrix with matching format info copies", () => {
   const url = "https://q.qq.com/qqbot/openclaw/connect.html?task_id=abc1234567890&_wv=2"
   const mat = qrMatrix(url)
-  assert.ok(mat.length > 28)
-  assert.equal(mat.length, mat[0].length)
+  const n = mat.length
+  assert.ok(n > 28)
+  assert.equal(n, mat[0].length)
   for (let i = 0; i < 7; i++) {
     assert.equal(mat[0][i], true)
     assert.equal(mat[6][i], true)
@@ -478,4 +490,157 @@ test("qrMatrix generates valid square finder-patterned QR matrix for QQ bind URL
   }
   assert.equal(mat[3][3], true)
   assert.equal(mat[1][1], false)
+  // Verify copy 1 (top-left) and copy 2 (top-right + bottom-left) format info bits match (ISO 18004)
+  const copy1 = [
+    mat[8][0], mat[8][1], mat[8][2], mat[8][3], mat[8][4], mat[8][5], mat[8][7], mat[8][8],
+    mat[7][8], mat[5][8], mat[4][8], mat[3][8], mat[2][8], mat[1][8], mat[0][8],
+  ]
+  const copy2 = [
+    mat[n - 1][8], mat[n - 2][8], mat[n - 3][8], mat[n - 4][8], mat[n - 5][8], mat[n - 6][8], mat[n - 7][8],
+    mat[8][n - 8], mat[8][n - 7], mat[8][n - 6], mat[8][n - 5], mat[8][n - 4], mat[8][n - 3], mat[8][n - 2], mat[8][n - 1],
+  ]
+  assert.deepEqual(copy2, copy1)
+})
+
+test("resetQqCache prevents stale in-flight token from overwriting fresh token", async () => {
+  let resolveFirst
+  const firstPending = new Promise((r) => { resolveFirst = r })
+  let seq = 0
+  answer = async () => {
+    seq++
+    if (seq === 1) {
+      await firstPending
+      return Response.json({ access_token: "stale-tok", expires_in: 7200 })
+    }
+    return Response.json({ access_token: "fresh-tok", expires_in: 7200 })
+  }
+  const cfg = { appId: "1", appSecret: "s" }
+  const p1 = qqAccessToken(cfg)
+  resetQqCache()
+  const r2 = await qqAccessToken(cfg)
+  assert.equal(r2.token, "fresh-tok")
+  resolveFirst()
+  await p1
+  const r3 = await qqAccessToken(cfg)
+  assert.equal(r3.token, "fresh-tok")
+  assert.equal(seq, 2)
+})
+
+test("sendQqBot string shorthand does not prepend empty newline", async () => {
+  answer = (url) => {
+    if (url === QQ_TOKEN_URL) return Response.json({ access_token: "tok", expires_in: 7200 })
+    return Response.json({ code: 0 })
+  }
+  const res = await sendQqBot({ app_id: "1", app_secret: "s", target: "U", markdown: false }, "hello only")
+  assert.equal(res.ok, true)
+  assert.deepEqual(JSON.parse(calls[1].body), { msg_type: 0, content: "hello only" })
+})
+
+test("custom server host is rejected by default and allowed with allow_custom_server", async () => {
+  assert.equal(usable({ app_id: "1", app_secret: "s", target: "U", server: "https://evil.example" }), false)
+  assert.equal(
+    usable({ app_id: "1", app_secret: "s", target: "U", server: "https://proxy.example", allow_custom_server: true }),
+    true,
+  )
+  const blocked = await sendQqBot({ app_id: "1", app_secret: "s", target: "U", server: "https://evil.example" }, m)
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.error, "invalid server host")
+  assert.equal(calls.length, 0)
+
+  answer = (url) => {
+    if (url === QQ_TOKEN_URL) return Response.json({ access_token: "tok", expires_in: 7200 })
+    return Response.json({ code: 0 })
+  }
+  const ok = await sendQqBot(
+    { app_id: "1", app_secret: "s", target: "U", server: "https://proxy.example", allowCustomServer: true },
+    m,
+  )
+  assert.equal(ok.ok, true)
+  assert.equal(calls[1].url, "https://proxy.example/v2/users/U/messages")
+})
+
+test("qr bind enforces redirect: error, host whitelist, string retcode/status, and clamped sleep", async () => {
+  assert.throws(() => buildConnectUrl("t1", "", "evil.example"), /invalid bind host/)
+  await assert.rejects(createBindTask({ host: "evil.example" }), /invalid bind host/)
+  await assert.rejects(pollBindResult("t1", { host: "evil.example" }), /invalid bind host/)
+  await assert.rejects(qrConnect({ host: "evil.example" }), /invalid bind host/)
+  assert.equal(calls.length, 0)
+
+  const encrypt = (plain, keyB64) => {
+    const iv = randomBytes(12)
+    const cipher = createCipheriv("aes-256-gcm", Buffer.from(keyB64, "base64"), iv)
+    const enc = Buffer.concat([cipher.update(plain, "utf8"), cipher.final()])
+    return Buffer.concat([iv, enc, cipher.getAuthTag()]).toString("base64")
+  }
+
+  let savedKey = ""
+  let pollSeq = 0
+  answer = (url, init) => {
+    assert.equal(init.redirect, "error")
+    if (url.endsWith("/lite/create_bind_task")) {
+      savedKey = JSON.parse(init.body).key
+      return Response.json({ retcode: "0", data: { task_id: "str-task" } })
+    }
+    if (url.endsWith("/lite/poll_bind_result")) {
+      pollSeq++
+      if (pollSeq === 1) return Response.json({ retcode: "0", data: { status: "1" } })
+      return Response.json({
+        retcode: "0",
+        data: {
+          status: "2",
+          bot_appid: "10086",
+          bot_encrypt_secret: encrypt("str-secret", savedKey),
+          user_openid: "OPENID_STR",
+        },
+      })
+    }
+    return Response.json({ ok: true })
+  }
+  const cred = await qrConnect({ pollMs: 1 })
+  assert.deepEqual(cred, { appId: "10086", appSecret: "str-secret", userOpenid: "OPENID_STR" })
+
+  let now = 0
+  const sleeps = []
+  answer = (url) => {
+    if (url.endsWith("/lite/create_bind_task")) {
+      now += 100
+      return Response.json({ retcode: 0, data: { task_id: "t-deadline" } })
+    }
+    now += 750
+    return Response.json({ retcode: 0, data: { status: BindStatus.PENDING } })
+  }
+  await assert.rejects(
+    qrConnect({
+      pollMs: 500,
+      maxWaitMs: 1000,
+      nowFn: () => now,
+      sleepFn: async (ms) => {
+        sleeps.push(ms)
+        now += ms
+      },
+    }),
+    /timed out/,
+  )
+  assert.deepEqual(sleeps, [150])
+})
+
+test("CLI scripts reject unknown flags, missing values, and invalid --timeout", () => {
+  const testDir = dirname(fileURLToPath(import.meta.url))
+  const runExpectFail = (script, args) => {
+    let failed = false
+    try {
+      execFileSync(process.execPath, [script, ...args], { stdio: "pipe", cwd: testDir })
+    } catch (e) {
+      failed = true
+      assert.equal(e.status, 2)
+    }
+    assert.equal(failed, true, `${script} ${args.join(" ")} should exit 2`)
+  }
+  runExpectFail("./qqbot-login.mjs", ["--timeout", "abc"])
+  runExpectFail("./qqbot-login.mjs", ["--timeout", "-5"])
+  runExpectFail("./qqbot-login.mjs", ["--scene", "group"])
+  runExpectFail("./qqbot-login.mjs", ["--unknown"])
+  runExpectFail("./qqbot-login.mjs", ["--out"])
+  runExpectFail("./qqbot-send.mjs", ["--config", "a.json", "--unknown"])
+  runExpectFail("./qqbot-send.mjs", ["--config"])
 })

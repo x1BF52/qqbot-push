@@ -14,7 +14,7 @@
 - **URL 过滤规避**：纯文本发送时自动在 URL 中插入零宽空格，绕过 QQ 的 `40054005` 未白名单 URL 拦截
 - **Token 缓存与并发安全**：按 `tokenUrl + appId + secretHash` 缓存 `access_token`，提前刷新；401 或业务码 `11244 / 11281 / 11282` 自动刷新并重试一次；并发 401 只刷新一次（single-flight）
 - **一键扫码绑定**：复刻 QQ 官方扫码绑定协议（`create_bind_task` / `poll_bind_result` + AES-256-GCM 解密 `AppSecret`），无需手动复制凭据
-- **安全默认值**：禁用重定向、强制 HTTPS、`token_url` 仅允许官方域名（`api.bot.qq.com` / `bots.qq.com`）、配置文件以 `0600` 权限写入、默认脱敏输出 `AppSecret`
+- **安全默认值**：全链路禁用重定向、强制 HTTPS、`token_url` / `server` / 扫码绑定域名默认仅允许官方域名（`api.bot.qq.com` / `bots.qq.com` / `sandbox.api.sgroup.qq.com` / `q.qq.com`）、配置通过同目录随机排他临时文件以 `0600` 权限原子写入、默认脱敏输出 `AppSecret`
 - **错误提示**：对 IP 白名单、`target` 与 `app_id` 不匹配（`11255`）、URL 过滤、Markdown 无权限等常见错误给出中文排查建议
 
 ## 目录结构
@@ -55,9 +55,8 @@ node qqbot-login.mjs --out qqbot.json
 
 | 参数 | 说明 |
 | --- | --- |
-| `--out <file>` | 配置输出路径（默认 `qqbot.json`，已存在时合并字段） |
-| `--scene <scene>` | `c2c`（默认）/ `group` / `channel` / `dms` |
-| `--host <host>` | 绑定接口域名（默认 `q.qq.com`） |
+| `--out <file>` | 配置输出路径（默认 `qqbot.json`，自动创建父目录，已存在时合并字段） |
+| `--host <host>` | 绑定接口域名（默认 `q.qq.com`，仅允许官方域名） |
 | `--timeout <seconds>` | 最长等待秒数，`0` 表示不限制（默认 `300`） |
 | `--no-test` | 绑定后不发送测试消息 |
 | `--no-save` | 只打印配置 JSON，不写文件 |
@@ -72,9 +71,9 @@ pip install cryptography
 python3 python/qqbot_push.py login --out qqbot.json
 ```
 
-参数与 Node 版一致（`--out` / `--scene` / `--host` / `--timeout` / `--no-test` / `--no-save` / `--show-secret`）。Python 版只打印绑定链接，不渲染终端二维码。
+参数与 Node 版一致（`--out` / `--host` / `--timeout` / `--no-test` / `--no-save` / `--show-secret`）。Python 版只打印绑定链接，不渲染终端二维码。
 
-> 扫码绑定默认得到的是 `c2c`（单聊）场景的 `user_openid`，可直接作为 `target` 给该用户发私聊消息。群聊 / 频道场景请把 `target` 换成对应的 `group_openid` / `channel_id` / `guild_id`。
+> 扫码绑定固定生成 `c2c`（单聊）配置，返回的是该用户的 `user_openid`。如需推送到群聊 / 频道，请在生成的 `qqbot.json` 中手动修改 `scene` 和 `target`（对应的 `group_openid` / `channel_id` / `guild_id`）。
 
 ### 3. 手动配置（已有 AppID / AppSecret）
 
@@ -128,7 +127,8 @@ Python 与 Node.js 均同时接受 `snake_case` 和 `camelCase` 键名，同一�
 | `sanitize_urls` | `sanitizeUrls` | C2C / 群聊纯文本中清洗 URL（插入零宽空格），默认 `true` |
 | `sandbox` | — | 使用沙箱域名 `https://sandbox.api.sgroup.qq.com`，默认 `false` |
 | `token_url` | `tokenUrl` | 自定义取 token 地址（仅允许 `api.bot.qq.com` / `bots.qq.com`，必须 HTTPS） |
-| `server` | — | 自定义 API 基础地址（必须 HTTPS），一般无需填写 |
+| `server` | — | 自定义 API 基础地址（必须 HTTPS；默认仅允许 `api.bot.qq.com` / `sandbox.api.sgroup.qq.com`） |
+| `allow_custom_server` | `allowCustomServer` | 设为 `true` 时允许 `server` 指向自建可信反代（注意：该地址会收到 `Authorization: QQBot <token>`），默认 `false` |
 | `is_wakeup` | `isWakeup` | C2C 场景下附带 `is_wakeup: true`（主动唤醒），默认 `false` |
 
 ## API 用法
