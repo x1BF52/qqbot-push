@@ -20,7 +20,7 @@ function requireValue(argv, i, flag) {
 }
 
 function parseArgs(argv) {
-  const args = { out: "qqbot.json", host: "q.qq.com", timeout: 300, save: true, test: true, showSecret: false }
+  const args = { out: "qqbot.json", host: "q.qq.com", timeout: 300, save: true, test: true, showSecret: false, qr: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === "--out") args.out = requireValue(argv, i++, a)
@@ -36,21 +36,23 @@ function parseArgs(argv) {
     } else if (a === "--no-save") args.save = false
     else if (a === "--no-test") args.test = false
     else if (a === "--show-secret") args.showSecret = true
+    else if (a === "--qr") args.qr = true
     else if (a === "-h" || a === "--help") {
       console.log(
         [
           "Usage: node qqbot-login.mjs [options]",
-          "  --out <file>        Where to save the bound c2c config JSON (default: qqbot.json)",
-          "  --host <host>       Bind API host (default: q.qq.com; official hosts only)",
-          "  --timeout <seconds> Max wait before giving up, 0 = no limit (default: 300)",
-          "  --no-test           Skip sending a test push after binding",
-          "  --no-save           Print config JSON instead of writing a file",
-          "  --show-secret       Print full AppSecret (default: redacted)",
+          "  --out <file>        Save bound c2c config JSON (default: qqbot.json)",
+          "  --host <host>       Bind API host (default: q.qq.com)",
+          "  --timeout <seconds> Max wait seconds, 0 = unlimited (default: 300)",
+          "  --qr                Render QR code in terminal",
+          "  --no-test           Skip test push after binding",
+          "  --no-save           Print config JSON instead of writing file",
+          "  --show-secret       Print full AppSecret",
         ].join("\n"),
       )
       process.exit(0)
     } else {
-      console.error(`未知参数: ${a}（使用 --help 查看用法）`)
+      console.error(`未知参数: ${a}`)
       process.exit(2)
     }
   }
@@ -137,14 +139,16 @@ async function main() {
       maxWaitMs: args.timeout > 0 ? args.timeout * 1000 : 0,
       signal: ac.signal,
       onQr(url) {
-        const art = tryRenderQr(url)
-        if (art) console.log("\n" + art)
-        console.log("请用手机 QQ 扫描二维码，或直接在手机 QQ / 浏览器打开下方链接完成绑定：\n")
+        if (args.qr) {
+          const art = tryRenderQr(url)
+          if (art) console.log("\n" + art)
+        }
+        console.log("\n在手机 QQ 中打开下方链接完成绑定：\n")
         console.log(`  ${url}\n`)
-        console.log("等待扫码确认中（按 Ctrl+C 取消）…")
+        console.log("等待确认中…")
       },
       onExpired() {
-        console.log("二维码已过期，正在自动刷新…")
+        console.log("链接已过期，正在刷新…")
       },
     })
   } catch (e) {
@@ -153,10 +157,10 @@ async function main() {
     process.exit(1)
   }
 
-  console.log("\n✅ 扫码绑定成功！")
-  console.log(`  AppID:       ${cred.appId}`)
-  console.log(`  User OpenID: ${cred.userOpenid || "(未返回，需手动填写 target)"}`)
-  console.log(`  AppSecret:   ${args.showSecret ? cred.appSecret : "***REDACTED***（加 --show-secret 查看）"}`)
+  console.log("\n绑定成功")
+  console.log(`  AppID:     ${cred.appId}`)
+  console.log(`  OpenID:    ${cred.userOpenid || "未返回"}`)
+  console.log(`  AppSecret: ${args.showSecret ? cred.appSecret : "已隐藏"}`)
 
   const channel = {
     app_id: cred.appId,
@@ -197,7 +201,7 @@ async function main() {
   merged = { ...merged, ...channel }
   try {
     writeConfigFile(args.out, merged)
-    console.log(`\n✅ 配置已保存到 ${args.out}（权限 0600）`)
+    console.log(`\n已保存: ${args.out}`)
   } catch (e) {
     console.error(`⚠️ 保存配置失败: ${e?.message ?? e}`)
     process.exit(1)

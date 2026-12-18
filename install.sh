@@ -47,15 +47,15 @@ ensure_tmp() {
 
 # 233boy-style colored helpers
 info() { printf '\033[36m[信息]\033[0m %s\n' "$*"; }
-ok()   { printf '\033[32m[成功]\033[0m %s\n' "$*"; }
-warn() { printf '\033[33m[提示]\033[0m %s\n' "$*"; }
+ok()   { printf '\033[32m[完成]\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[注意]\033[0m %s\n' "$*"; }
 err()  { printf '\033[31m[错误]\033[0m %s\n' "$*" >&2; }
 
 banner() {
-  printf '\n\033[1;34m========================================\033[0m\n'
-  printf '\033[1;32m  qqbot-push 安装与管理工具\033[0m\n'
-  printf '\033[36m  https://github.com/%s\033[0m\n' "$REPO"
-  printf '\033[1;34m========================================\033[0m\n\n'
+  printf '\n\033[1;34m------------------------------------\033[0m\n'
+  printf '  \033[1mqqbot-push\033[0m\n'
+  printf '  \033[90mhttps://github.com/%s\033[0m\n' "$REPO"
+  printf '\033[1;34m------------------------------------\033[0m\n\n'
 }
 
 usage() {
@@ -319,7 +319,7 @@ ensure_node_and_tools() {
   fi
 
   if [[ $((need_node + need_dl + need_tar)) -eq 0 ]]; then
-    ok "环境检查通过：Node.js $(node -v)"
+    info "Node.js $(node -v)"
     return 0
   fi
 
@@ -365,7 +365,7 @@ ensure_node_and_tools() {
     warn "Alpine 可执行：apk add --no-cache nodejs"
     return 1
   fi
-  ok "环境检查通过：Node.js $(node -v)"
+  ok "Node.js $(node -v) 已就绪"
 }
 
 download_source() {
@@ -377,7 +377,7 @@ download_source() {
   if [[ -n "$GH_PROXY" ]]; then
     local proxy="${GH_PROXY%/}"
     url="${proxy}/${url#https://github.com/}"
-    warn "使用自定义下载代理: $proxy（代理具备等同源码供应方的信任权限）"
+    warn "使用代理下载: $proxy"
   fi
   local tarball="$TMP_DIR/src.tar.gz"
   info "正在下载源码: $url"
@@ -471,14 +471,14 @@ install_files() {
   ln -sf "$INSTALL_DIR/node/qqbot-server.mjs" "$BIN_DIR/qqbot-server"
   ln -sf "$INSTALL_DIR/node/qqbot-login.mjs" "$BIN_DIR/qqbot-login"
   ln -sf "$INSTALL_DIR/node/qqbot-send.mjs" "$BIN_DIR/qqbot-send"
-  ok "程序已安装到 $INSTALL_DIR，命令已链接至 $BIN_DIR"
+  ok "已安装到 $INSTALL_DIR"
 }
 
 ensure_service_user() {
   if id "$SERVICE_USER" >/dev/null 2>&1; then
     return 0
   fi
-  info "创建低权限系统用户: $SERVICE_USER"
+  info "创建运行用户: $SERVICE_USER"
   if command -v useradd >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
   elif command -v adduser >/dev/null 2>&1; then
@@ -594,16 +594,16 @@ do_bind() {
   rm -f "$bound"
   if ! node "$INSTALL_DIR/node/qqbot-login.mjs" --out "$bound" --no-test; then
     rm -f "$bound"
-    warn "扫码绑定未完成，配置未改动。"
+    warn "已取消绑定，配置未改动。"
     return 1
   fi
   if ! merge_bound_into_config "$bound"; then
     rm -f "$bound"
-    err "合并凭据到 $cfg_file 失败，原配置未被修改。"
+    err "写入 $cfg_file 失败，原配置未改动。"
     return 1
   fi
   rm -f "$bound"
-  ok "扫码凭据已安全写入 $cfg_file（push_token 与文件权限已保留）"
+  ok "已更新配置: $cfg_file"
   if [[ "$auto_restart" -eq 1 && "$(id -u)" -eq 0 && "$NO_SERVICE" -eq 0 ]]; then
     enable_and_restart_service || return 1
   fi
@@ -685,11 +685,11 @@ NODE
   fi
   rm -f "$tmp_cfg"
   NEW_CONFIG_CREATED=1
-  ok "已生成初始配置: $cfg_file（已自动生成 64 位随机 push_token）"
+  ok "已创建配置: $cfg_file"
 
   if [[ "$ASSUME_YES" -eq 0 && -t 0 && -t 1 ]]; then
     printf '\n'
-    read -r -p "是否现在扫码绑定 QQ 官方机器人并自动写入配置？[Y/n] " ans || ans="n"
+    read -r -p "现在绑定 QQ 机器人？[Y/n] " ans || ans="n"
     if [[ -z "$ans" || "$ans" =~ ^[Yy]$ ]]; then
       if ! do_bind 0; then
         warn "稍后可运行 qqbot-push bind 完成绑定。"
@@ -718,21 +718,31 @@ enable_and_restart_service() {
       return 1
     fi
     if ! systemctl restart qqbot-push; then
-      err "启动 systemd 服务失败，请查看：journalctl -u qqbot-push -n 30"
+      err "启动失败，请查看日志: qqbot-push log"
       return 1
     fi
-    ok "systemd 服务已启动并已启用开机自启"
+    sleep 0.5
+    if ! systemctl is-active --quiet qqbot-push 2>/dev/null; then
+      err "服务启动后退出，请检查端口占用或查看日志: qqbot-push log"
+      return 1
+    fi
+    ok "服务已启动并设为开机自启"
     return 0
   elif [[ "$init_sys" == "openrc" && -f /etc/init.d/qqbot-push ]]; then
     if ! rc-update add qqbot-push default >/dev/null 2>&1; then
-      err "注册 OpenRC 开机自启失败，请检查：rc-update add qqbot-push default"
+      err "设置开机自启失败: rc-update add qqbot-push default"
       return 1
     fi
     if ! (rc-service qqbot-push restart || rc-service qqbot-push start); then
-      err "启动 OpenRC 服务失败，请查看：/var/log/qqbot-push.log"
+      err "启动失败，请查看日志: /var/log/qqbot-push.log"
       return 1
     fi
-    ok "OpenRC 服务已启动并已启用开机自启"
+    sleep 0.5
+    if ! rc-service qqbot-push status >/dev/null 2>&1; then
+      err "服务启动后退出，请检查端口占用或查看日志: /var/log/qqbot-push.log"
+      return 1
+    fi
+    ok "服务已启动并设为开机自启"
     return 0
   fi
   return 0
@@ -786,8 +796,7 @@ EOF
     if config_is_ready; then
       enable_and_restart_service || return 1
     else
-      warn "已写入 systemd 服务，但尚未完成 QQ 凭据配置，暂未启动。"
-      info "运行 qqbot-push bind 扫码绑定后将自动启用自启并启动服务。"
+      warn "尚未填写 QQ 凭据，服务暂未启动。运行 qqbot-push bind 完成绑定。"
     fi
   elif [[ "$init_sys" == "openrc" ]]; then
     ensure_service_user || return 1
@@ -831,8 +840,7 @@ EOF
     if config_is_ready; then
       enable_and_restart_service || return 1
     else
-      warn "已写入 OpenRC 服务，但尚未完成 QQ 凭据配置，暂未启动。"
-      info "运行 qqbot-push bind 扫码绑定后将自动启用自启并启动服务。"
+      warn "尚未填写 QQ 凭据，服务暂未启动。运行 qqbot-push bind 完成绑定。"
     fi
   else
     warn "未检测到 systemd 或 OpenRC，跳过系统服务注册。可手动启动：qqbot-server --config $cfg_file"
@@ -843,11 +851,29 @@ do_restart() {
   local init_sys
   init_sys="$(detect_init)"
   if [[ "$init_sys" == "systemd" && -f /etc/systemd/system/qqbot-push.service ]]; then
-    systemctl restart qqbot-push && ok "已重启 systemd 服务"
+    if ! systemctl restart qqbot-push; then
+      err "重启失败，请查看日志: qqbot-push log"
+      return 1
+    fi
+    sleep 0.5
+    if ! systemctl is-active --quiet qqbot-push 2>/dev/null; then
+      err "服务启动后退出，请检查端口占用或查看日志: qqbot-push log"
+      return 1
+    fi
+    ok "服务已重启"
   elif [[ "$init_sys" == "openrc" && -f /etc/init.d/qqbot-push ]]; then
-    (rc-service qqbot-push restart || rc-service qqbot-push start) && ok "已重启 OpenRC 服务"
+    if ! (rc-service qqbot-push restart || rc-service qqbot-push start); then
+      err "重启失败，请查看日志: /var/log/qqbot-push.log"
+      return 1
+    fi
+    sleep 0.5
+    if ! rc-service qqbot-push status >/dev/null 2>&1; then
+      err "服务启动后退出，请检查端口占用或查看日志: /var/log/qqbot-push.log"
+      return 1
+    fi
+    ok "服务已重启"
   else
-    warn "未注册系统服务，请手动运行：qqbot-server --config $CONFIG_DIR/server.json"
+    warn "未注册系统服务，可手动运行: qqbot-server --config $CONFIG_DIR/server.json"
     return 1
   fi
 }
@@ -897,7 +923,7 @@ do_token() {
     return 1
   fi
   if [[ "$ASSUME_YES" -eq 0 && -t 0 ]]; then
-    read -r -p "即将在终端打印 push_token（注意防录屏），继续？[y/N] " ans || ans="n"
+    read -r -p "在终端显示推送密钥？[y/N] " ans || ans="n"
     [[ "$ans" =~ ^[Yy]$ ]] || return 0
   fi
   QQBOT_CFG="$cfg_file" node <<'NODE'
@@ -930,7 +956,7 @@ do_test() {
   local listen
   listen="$(effective_listen)"
   if ! config_is_ready; then
-    err "配置尚未完成（缺少 app_id / app_secret / target 或 push_token），请先运行 qqbot-push bind 或编辑 $cfg_file。"
+    err "配置尚未完成，请先运行 qqbot-push bind。"
     return 1
   fi
   info "正在向 http://${listen}/push 发送测试消息…"
@@ -967,7 +993,7 @@ const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
     console.error(`\x1b[31m[错误]\x1b[0m HTTP ${res.status}: ${text}`);
     process.exit(1);
   } catch (e) {
-    console.error(`\x1b[31m[错误]\x1b[0m 无法连接到 http://${target}/push（服务可能未启动）: ${e.message}`);
+    console.error(`\x1b[31m[错误]\x1b[0m 无法连接 http://${target}/push: ${e.message}`);
     process.exit(1);
   }
 })();
@@ -1045,7 +1071,7 @@ do_uninstall() {
         warn "已删除已知配置文件，但 $CONFIG_DIR 非空，保留其余文件。"
     fi
   elif [[ -d "$CONFIG_DIR" ]]; then
-    info "已保留配置目录: $CONFIG_DIR（如需删除已知配置请加 --purge）"
+    info "配置已保留: $CONFIG_DIR"
   fi
   ok "卸载完成。"
 }
@@ -1077,50 +1103,46 @@ do_install_or_update() {
 
   local listen_now
   listen_now="$(effective_listen)"
-  printf '\n\033[1;32m================ %s ================\033[0m\n' "$([[ "$action" == "update" ]] && echo "更新完成" || echo "安装完成")"
-  printf '  安装目录: %s\n' "$INSTALL_DIR"
-  printf '  配置文件: %s/server.json\n' "$CONFIG_DIR"
-  printf '  监听地址: http://%s\n' "$listen_now"
-  printf '  可用命令: qqbot-push（管理菜单）/ qqbot-server / qqbot-login / qqbot-send\n'
+  printf '\n\033[1;32m%s\033[0m\n' "$([[ "$action" == "update" ]] && echo "更新完成" || echo "安装完成")"
+  printf '  目录: %s\n' "$INSTALL_DIR"
+  printf '  配置: %s/server.json\n' "$CONFIG_DIR"
+  printf '  地址: http://%s\n' "$listen_now"
+  printf '  命令: qqbot-push\n'
   if [[ "$NEW_CONFIG_CREATED" -eq 1 ]]; then
-    if [[ -t 1 && -t 0 && "$ASSUME_YES" -eq 0 ]]; then
-      info "推送密钥已写入 $CONFIG_DIR/server.json，可随时运行 qqbot-push token 查看。"
-    else
-      info "推送密钥已安全写入 $CONFIG_DIR/server.json（非交互模式下不回显，运行 qqbot-push token 查看）。"
-    fi
+    printf '  密钥: qqbot-push token\n'
   fi
   if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
-    warn "$BIN_DIR 不在 PATH 中，可添加到 shell 配置：export PATH=\"$BIN_DIR:\$PATH\""
+    warn "$BIN_DIR 不在 PATH 中: export PATH=\"$BIN_DIR:\$PATH\""
   fi
-  printf '\n  下一步:\n'
+  printf '\n'
   if ! config_is_ready; then
-    printf '    1) 扫码绑定 QQ 机器人: qqbot-push bind\n'
-    printf '    2) 在 q.qq.com「开发设置 → IP 白名单」添加本机公网出口 IP\n'
-    printf '    3) 发送测试推送:       qqbot-push test\n'
+    printf '  下一步:\n'
+    printf '    1. qqbot-push bind   绑定 QQ 机器人\n'
+    printf '    2. 去 q.qq.com 添加本机公网 IP 到白名单\n'
+    printf '    3. qqbot-push test   发送测试推送\n'
   else
-    printf '    - 发送测试推送: qqbot-push test\n'
-    printf '    - 打开管理菜单: qqbot-push\n'
-    printf '    - 确认已在 q.qq.com IP 白名单添加本机公网出口 IP\n'
+    printf '  运行 qqbot-push test 测试推送，或 qqbot-push 打开菜单。\n'
   fi
-  printf '\033[1;32m==========================================\033[0m\n\n'
+  printf '\n'
 }
 
 do_menu() {
   while true; do
     banner
-    printf '  目录: %s | 状态: %b\n' "$INSTALL_DIR" "$(service_state_label)"
-    printf '  配置: %s/server.json | 地址: http://%s\n\n' "$CONFIG_DIR" "$(effective_listen)"
-    printf '  \033[32m1.\033[0m 更新程序（保留配置）\n'
-    printf '  \033[32m2.\033[0m 扫码绑定 / 重新绑定 QQ 机器人\n'
-    printf '  \033[32m3.\033[0m 启动 / 重启服务\n'
+    printf '  状态: %b\n' "$(service_state_label)"
+    printf '  地址: http://%s\n' "$(effective_listen)"
+    printf '  配置: %s/server.json\n\n' "$CONFIG_DIR"
+    printf '  \033[32m1.\033[0m 更新程序\n'
+    printf '  \033[32m2.\033[0m 绑定 QQ\n'
+    printf '  \033[32m3.\033[0m 重启服务\n'
     printf '  \033[32m4.\033[0m 停止服务\n'
-    printf '  \033[32m5.\033[0m 查看服务状态\n'
-    printf '  \033[32m6.\033[0m 查看最近日志\n'
-    printf '  \033[32m7.\033[0m 发送测试推送\n'
-    printf '  \033[32m8.\033[0m 查看 push_token\n'
-    printf '  \033[31m9.\033[0m 卸载 qqbot-push\n'
-    printf '  \033[90m0.\033[0m 退出\n\n'
-    read -r -p "请选择 [0-9]: " choice || break
+    printf '  \033[32m5.\033[0m 服务状态\n'
+    printf '  \033[32m6.\033[0m 查看日志\n'
+    printf '  \033[32m7.\033[0m 测试推送\n'
+    printf '  \033[32m8.\033[0m 查看密钥\n\n'
+    printf '  \033[90m9. 卸载\033[0m\n'
+    printf '  \033[90m0. 退出\033[0m\n\n'
+    read -r -p "选择 [0-9]: " choice || break
     printf '\n'
     case "$choice" in
       1)
@@ -1142,7 +1164,7 @@ do_menu() {
       *) warn "无效选项: $choice" ;;
     esac
     printf '\n'
-    read -r -p "按回车键返回菜单…" _ || break
+    read -r -p "按回车返回…" _ || break
   done
 }
 

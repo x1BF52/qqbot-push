@@ -56,7 +56,7 @@ cd node
 node qqbot-login.mjs --out qqbot.json
 ```
 
-终端会打印二维码和绑定链接，用**手机 QQ** 扫码或直接打开链接确认即可。绑定成功后会自动发送一条测试消息，并把配置写入 `qqbot.json`（权限 `0600`）。
+终端会打印绑定链接（加 `--qr` 可同时打印终端二维码），用**手机 QQ** 打开链接确认即可。绑定成功后会自动发送一条测试消息，并把配置写入 `qqbot.json`（权限 `0600`）。
 
 常用参数：
 
@@ -65,6 +65,7 @@ node qqbot-login.mjs --out qqbot.json
 | `--out <file>` | 配置输出路径（默认 `qqbot.json`，自动创建父目录，已存在时合并字段） |
 | `--host <host>` | 绑定接口域名（默认 `q.qq.com`，仅允许官方域名） |
 | `--timeout <seconds>` | 最长等待秒数，`0` 表示不限制（默认 `300`） |
+| `--qr` | 在终端打印二维码（默认仅打印绑定链接） |
 | `--no-test` | 绑定后不发送测试消息 |
 | `--no-save` | 只打印配置 JSON，不写文件 |
 | `--show-secret` | 打印完整 `AppSecret`（默认脱敏） |
