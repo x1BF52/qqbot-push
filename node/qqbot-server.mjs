@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Standalone zero-dependency Webhook -> QQ Official Bot HTTP relay.
 // Usage:
-//   node qqbot-server.mjs --config server.json [--listen 127.0.0.1:8787]
+//   node qqbot-server.mjs --config server.json [--listen 127.0.0.1:7319]
 //   QQBOT_WEBHOOK_TOKEN=... node qqbot-server.mjs --config qqbot.json
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto"
 import { readFileSync, realpathSync } from "node:fs"
@@ -10,7 +10,7 @@ import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { sendQqBot, usable } from "./qqbot.mjs"
 
-export const DEFAULT_LISTEN = "127.0.0.1:8787"
+export const DEFAULT_LISTEN = "127.0.0.1:7319"
 export const DEFAULT_MAX_BODY_BYTES = 65_536
 export const DEFAULT_MAX_MESSAGE_CHARS = 4_000
 export const DEFAULT_MAX_INFLIGHT = 20
@@ -37,7 +37,7 @@ function positiveInt(v, fallback) {
 
 export function parseListen(raw) {
   const text = String(raw || DEFAULT_LISTEN).trim()
-  if (!text) return { host: "127.0.0.1", port: 8787 }
+  if (!text) return { host: "127.0.0.1", port: 7319 }
   let host = "127.0.0.1"
   let portStr = ""
   if (text.startsWith("[")) {

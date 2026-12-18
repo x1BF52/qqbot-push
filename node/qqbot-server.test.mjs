@@ -121,10 +121,10 @@ test("loadServerConfig rejects non-string/placeholder tokens, duplicate names, m
 })
 
 test("parseListen validates host:port and IPv6", () => {
-  assert.deepEqual(parseListen("127.0.0.1:8787"), { host: "127.0.0.1", port: 8787 })
+  assert.deepEqual(parseListen("127.0.0.1:7319"), { host: "127.0.0.1", port: 7319 })
   assert.deepEqual(parseListen("[::1]:9000"), { host: "::1", port: 9000 })
   assert.throws(() => parseListen("localhost"), /invalid listen/)
-  assert.throws(() => parseListen("[]:8787"), /empty host/)
+  assert.throws(() => parseListen("[]:7319"), /empty host/)
   assert.throws(() => parseListen("127.0.0.1:99999"), /invalid listen port/)
 })
 

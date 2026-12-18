@@ -187,7 +187,7 @@ node node/qqbot-server.mjs --config server.json
 
 ```sh
 # curl 发送
-curl -X POST http://127.0.0.1:8787/push \
+curl -X POST http://127.0.0.1:7319/push \
   -H "Authorization: Bearer $QQBOT_WEBHOOK_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"title": "构建完成", "body": "全部测试通过"}'
@@ -211,7 +211,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now qqbot-push
 sudo journalctl -u qqbot-push -f
 ```
 
-> 默认仅监听 `127.0.0.1:8787`。如需跨机器调用，请通过 Caddy / Nginx / Cloudflare Tunnel 提供 HTTPS 反代。
+> 默认仅监听 `127.0.0.1:7319`。如需跨机器调用，请通过 Caddy / Nginx / Cloudflare Tunnel 提供 HTTPS 反代。
 
 ### Alpine / OpenRC 部署
 

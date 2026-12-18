@@ -21,7 +21,7 @@ NO_SERVICE=0
 NO_SERVICE_EXPLICIT=0
 ASSUME_YES=0
 PURGE=0
-LISTEN_ADDR="127.0.0.1:8787"
+LISTEN_ADDR="127.0.0.1:7319"
 LISTEN_EXPLICIT=0
 DIR_EXPLICIT=0
 BIN_EXPLICIT=0
@@ -82,7 +82,7 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
   --dir <path>            安装目录（默认 root: /opt/qqbot-push，非 root: ~/.local/share/qqbot-push）
   --bin <path>            命令软链接目录（默认 root: /usr/local/bin，非 root: ~/.local/bin）
   --config-dir <path>     配置目录（默认 root: /etc/qqbot-push，非 root: ~/.config/qqbot-push）
-  --listen <host:port>    初始监听地址（默认 127.0.0.1:8787）
+  --listen <host:port>    初始监听地址（默认 127.0.0.1:7319）
   --repo <owner/repo>     GitHub 仓库（默认 x1BF52/qqbot-push，也可用 QQBOT_REPO）
   --branch <name>         GitHub 分支或标签（默认 main，也可用 QQBOT_BRANCH）
   --gh-proxy <url>        GitHub HTTPS 加速前缀（也可用 QQBOT_GH_PROXY）
@@ -653,7 +653,7 @@ init_config() {
 const { randomBytes } = require("node:crypto");
 const token = randomBytes(32).toString("hex");
 const cfg = {
-  listen: process.env.QQBOT_LISTEN || "127.0.0.1:8787",
+  listen: process.env.QQBOT_LISTEN || "127.0.0.1:7319",
   default_channel: "default",
   max_body_bytes: 65536,
   max_message_chars: 4000,
@@ -945,7 +945,7 @@ if (typeof token !== "string" || !token.trim()) {
   console.error("缺少 push_token，无法发起测试。");
   process.exit(1);
 }
-let target = String(process.env.QQBOT_LISTEN || "127.0.0.1:8787").trim();
+let target = String(process.env.QQBOT_LISTEN || "127.0.0.1:7319").trim();
 if (target.startsWith("0.0.0.0:")) target = "127.0.0.1:" + target.slice("0.0.0.0:".length);
 else if (target.startsWith("[::]:")) target = "[::1]:" + target.slice("[::]:".length);
 else if (target.startsWith("*:")) target = "127.0.0.1:" + target.slice(2);
