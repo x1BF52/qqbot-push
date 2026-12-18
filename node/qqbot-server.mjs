@@ -17,7 +17,7 @@ export const DEFAULT_MAX_INFLIGHT = 20
 export const DEFAULT_SEND_TIMEOUT_MS = 15_000
 export const DEFAULT_RATE_PER_MINUTE = 20
 export const DEFAULT_RATE_BURST = 5
-const SERVER_VERSION = "0.2.2"
+const SERVER_VERSION = "0.2.3"
 
 function sha256Buf(text) {
   return createHash("sha256").update(String(text), "utf8").digest()

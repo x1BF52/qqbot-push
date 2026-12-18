@@ -127,13 +127,29 @@ python3 python/qqbot_push.py test --config qqbot.json
 bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh)
 
 # wget
-bash <(wget -qO- -o- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
+bash <(wget -qO- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
+
+# 极简 Alpine（默认 ash 不支持进程替换 <()，可先安装 bash 后通过 mktemp 临时文件执行）
+apk add --no-cache bash curl
+f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh -o "$f" && bash "$f"; rm -f "$f"
 ```
 
-脚本会自动检查/安装依赖（需 Node.js >= 20.3）、安装 `qqbot-server` / `qqbot-login` / `qqbot-send` 命令、以安全权限生成带 64 位随机 `push_token` 的初始 `server.json`，并可选立即扫码绑定、自动注册 systemd 或 OpenRC 服务。
+脚本会自动检查/安装依赖（需 Node.js >= 20.3）、安装 `qqbot-push`（管理菜单）及 `qqbot-server` / `qqbot-login` / `qqbot-send` 命令、以安全权限生成带 64 位随机 `push_token` 的初始 `server.json`，并可选立即扫码绑定、自动注册 systemd 或 OpenRC 服务。
 
-> 极简 Alpine 若未装 `bash`/`curl`，先执行 `apk add --no-cache bash curl`。如需 GitHub 加速前缀，可传 `QQBOT_GH_PROXY="https://your-proxy/gh"`。
-> 后续更新：`bash /opt/qqbot-push/install.sh --update`（保留配置）；卸载：`bash /opt/qqbot-push/install.sh --uninstall`（加 `--purge` 一并删除配置）。
+安装完成后，随时运行 **`qqbot-push`** 即可打开彩色交互管理菜单（更新、扫码重绑、启停、看日志、发测试推送、查看 `push_token`、卸载），也支持直接传子命令：
+
+```bash
+qqbot-push bind       # 扫码绑定 / 重新绑定 QQ 官方机器人（自动启用自启并重启）
+qqbot-push test       # 发送一条测试推送到 default 通道
+qqbot-push status     # 查看服务状态与监听地址
+qqbot-push log        # 查看最近 30 条日志
+qqbot-push restart    # 启动 / 重启服务
+qqbot-push token      # 查看已配置通道的 push_token（默认确认后显示）
+qqbot-push update     # 更新程序代码（保留配置）
+qqbot-push uninstall  # 卸载（非交互需加 -y；加 --purge 一并删除已知配置文件）
+```
+
+> 如需 GitHub 加速前缀，可传 `QQBOT_GH_PROXY="https://your-proxy/gh"`（仅允许 HTTPS；注意第三方代理具备等同源码供应方的信任权限）。
 
 ### 手动启动方式
 
