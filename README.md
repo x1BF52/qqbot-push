@@ -42,6 +42,7 @@ qqbot-push/
 │   ├── server.json.example  # 多通道 Webhook 服务配置示例
 │   ├── python_send.py
 │   └── node_send.mjs
+├── install.sh               # 一键安装 / 更新 / 卸载脚本（systemd & OpenRC）
 ├── LICENSE
 └── README.md
 ```
@@ -119,7 +120,22 @@ python3 python/qqbot_push.py test --config qqbot.json
 
 如果你有固定公网 IP 的 VPS，可以把 `qqbot-server.mjs` 跑成常驻转发器：所有脚本、监控或 `tgq` 只需发 HTTP POST，统一从这一台机器推到 QQ（解决 QQ IP 白名单、集中管理凭据、复用 2 小时 `access_token`）。
 
-### 启动方式
+### 一键安装（推荐，支持 Debian/Ubuntu systemd 与 Alpine OpenRC）
+
+```bash
+# curl
+bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh)
+
+# wget
+bash <(wget -qO- -o- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
+```
+
+脚本会自动检查/安装依赖（需 Node.js >= 20.3）、安装 `qqbot-server` / `qqbot-login` / `qqbot-send` 命令、以安全权限生成带 64 位随机 `push_token` 的初始 `server.json`，并可选立即扫码绑定、自动注册 systemd 或 OpenRC 服务。
+
+> 极简 Alpine 若未装 `bash`/`curl`，先执行 `apk add --no-cache bash curl`。如需 GitHub 加速前缀，可传 `QQBOT_GH_PROXY="https://your-proxy/gh"`。
+> 后续更新：`bash /opt/qqbot-push/install.sh --update`（保留配置）；卸载：`bash /opt/qqbot-push/install.sh --uninstall`（加 `--purge` 一并删除配置）。
+
+### 手动启动方式
 
 **1. 复用现有单通道 `qqbot.json`：**
 

@@ -1,6 +1,6 @@
 {
   "name": "qqbot-push",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Standalone QQ Official Bot (QQ 开放平台机器人) push + one-click QR bind toolkit (zero dependencies)",
   "type": "module",
   "main": "./qqbot.mjs",
