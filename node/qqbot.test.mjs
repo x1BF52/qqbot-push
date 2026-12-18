@@ -536,6 +536,47 @@ test("sendQqBot string shorthand does not prepend empty newline", async () => {
   assert.deepEqual(JSON.parse(calls[1].body), { msg_type: 0, content: "hello only" })
 })
 
+test("empty code field falls through to errcode", async () => {
+  answer = (url) => {
+    if (url === QQ_TOKEN_URL) return Response.json({ access_token: "tok", expires_in: 7200 })
+    return Response.json({ code: "", errcode: 123, errmsg: "boom" })
+  }
+  const res = await sendQqBot({ app_id: "1", app_secret: "s", target: "U", markdown: false }, m)
+  assert.equal(res.ok, false)
+  assert.equal(res.error, "boom")
+})
+
+test("sendQqBot timeoutMs aborts caller without cancelling shared token fetch", async () => {
+  let resolveTok
+  const tokGate = new Promise((r) => {
+    resolveTok = r
+  })
+  let tokAborted = false
+  let tokCalls = 0
+  answer = async (url, init) => {
+    if (url === QQ_TOKEN_URL) {
+      tokCalls++
+      init.signal?.addEventListener("abort", () => {
+        tokAborted = true
+      })
+      await tokGate
+      return Response.json({ access_token: "shared-tok", expires_in: 7200 })
+    }
+    return Response.json({ code: 0 })
+  }
+  const cfg = { app_id: "1", app_secret: "s", target: "U", markdown: false }
+  const pFastTimeout = sendQqBot(cfg, "first", { timeoutMs: 20 })
+  const pPatient = sendQqBot(cfg, "second", { timeoutMs: 2000 })
+  const r1 = await pFastTimeout
+  assert.equal(r1.ok, false)
+  assert.equal(r1.timedOut, true)
+  assert.equal(tokAborted, false)
+  resolveTok()
+  const r2 = await pPatient
+  assert.equal(r2.ok, true)
+  assert.equal(tokCalls, 1)
+})
+
 test("custom server host is rejected by default and allowed with allow_custom_server", async () => {
   assert.equal(usable({ app_id: "1", app_secret: "s", target: "U", server: "https://evil.example" }), false)
   assert.equal(

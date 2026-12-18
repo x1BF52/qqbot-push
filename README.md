@@ -29,11 +29,16 @@ qqbot-push/
 │   ├── qqbot-qr.mjs         # 扫码绑定协议（AES-256-GCM）
 │   ├── qqbot-login.mjs      # CLI：扫码绑定并写入配置（终端二维码）
 │   ├── qqbot-send.mjs       # CLI：按配置发送消息 / 测试推送
+│   ├── qqbot-server.mjs     # 常驻 Webhook → QQ 转发服务（零依赖 node:http）
 │   ├── qr-matrix.mjs        # 零依赖二维码矩阵编码器（终端半块字符渲染）
-│   ├── qqbot.test.mjs       # node --test 测试
+│   ├── qqbot.test.mjs       # 核心与扫码测试
+│   ├── qqbot-server.test.mjs # Webhook 转发服务测试
 │   └── package.json
+├── deploy/
+│   └── qqbot-push.service   # Debian / systemd 常驻服务示例
 ├── examples/
-│   ├── qqbot.json.example   # 配置示例
+│   ├── qqbot.json.example   # 单通道配置示例
+│   ├── server.json.example  # 多通道 Webhook 服务配置示例
 │   ├── python_send.py
 │   └── node_send.mjs
 ├── LICENSE
@@ -108,6 +113,72 @@ Python CLI：
 python3 python/qqbot_push.py send --config qqbot.json --title "构建完成" --body "全部测试通过"
 python3 python/qqbot_push.py test --config qqbot.json
 ```
+
+## Webhook 转发服务（Node.js）
+
+如果你有固定公网 IP 的 VPS，可以把 `qqbot-server.mjs` 跑成常驻转发器：所有脚本、监控或 `tgq` 只需发 HTTP POST，统一从这一台机器推到 QQ（解决 QQ IP 白名单、集中管理凭据、复用 2 小时 `access_token`）。
+
+### 启动方式
+
+**1. 复用现有单通道 `qqbot.json`：**
+
+```sh
+export QQBOT_WEBHOOK_TOKEN="$(openssl rand -hex 32)"
+node node/qqbot-server.mjs --config qqbot.json
+```
+
+**2. 多通道配置 `server.json`（推荐，参考 `examples/server.json.example`）：**
+
+每个通道配置独立的 `push_token`，避免 `qqbot-login` 合并顶层字段时污染服务配置：
+
+```sh
+install -m 0600 examples/server.json.example server.json
+# 编辑 server.json，为每个通道填入独立随机密钥（openssl rand -hex 32）及 QQ 凭据
+node node/qqbot-server.mjs --config server.json
+```
+
+> 即使监听 `127.0.0.1`，缺少 `push_token` 也会拒绝启动；不支持 URL query 传 token。
+
+### HTTP 接口
+
+| 路由 | 方法 | 说明 |
+| --- | --- | --- |
+| `/health` | `GET` | 存活检查，仅返回 `{"ok":true}`（不暴露通道列表） |
+| `/push` | `POST` | 推送到 `default_channel`（默认 `default`） |
+| `/push/:channel` | `POST` | 推送到指定通道（未知通道与错误 token 统一返回 `401`） |
+
+- **鉴权 Header**：`Authorization: Bearer <token>` 或 `X-Push-Token: <token>`（两者不可同时出现）
+- **Content-Type**：`application/json` 或 `text/plain`（最大 64 KiB，按实际字节累计；消息合并上限 4000 字符）
+- **JSON 字段提取**：仅提取 `title`（`subject`/`head`）与 `body`（`text`/`message`/`content`/`desp`/`msg`），绝不与通道配置合并；未知结构返回 `400`
+- **返回码**：`200` 成功、`400` 消息非法、`401` 鉴权失败/未知通道、`413` 请求体过大、`415` 类型不支持、`429` 限流（含 `Retry-After`）、`502` QQ 上游失败、`503` 并发已满或退出中、`504` 超时
+
+```sh
+# curl 发送
+curl -X POST http://127.0.0.1:8787/push \
+  -H "Authorization: Bearer $QQBOT_WEBHOOK_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "构建完成", "body": "全部测试通过"}'
+
+# Uptime Kuma（通用 Webhook，默认发送 {"msg": "..."}）直接填 /push + Authorization Header 即可
+```
+
+### Debian / systemd 部署
+
+```sh
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin qqbot
+sudo install -d -m 0755 /opt/qqbot-push/node
+sudo install -d -m 0750 -o root -g qqbot /etc/qqbot-push
+sudo install -m 0644 node/qqbot.mjs /opt/qqbot-push/node/qqbot.mjs
+sudo install -m 0755 node/qqbot-server.mjs /opt/qqbot-push/node/qqbot-server.mjs
+# 先以 0640 创建配置文件再编辑，避免明文凭据暴露窗口
+sudo install -m 0640 -o root -g qqbot examples/server.json.example /etc/qqbot-push/server.json
+sudo editor /etc/qqbot-push/server.json   # 为每个通道填入独立随机 push_token（openssl rand -hex 32）及 QQ 凭据
+sudo install -m 0644 deploy/qqbot-push.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now qqbot-push
+sudo journalctl -u qqbot-push -f
+```
+
+> 默认仅监听 `127.0.0.1:8787`。如需跨机器调用，请通过 Caddy / Nginx / Cloudflare Tunnel 提供 HTTPS 反代。
 
 ## 配置字段
 

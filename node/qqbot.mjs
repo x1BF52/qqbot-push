@@ -172,16 +172,82 @@ function codeToInt(code) {
   return Number.isFinite(num) && Number.isInteger(num) ? num : undefined
 }
 
-async function postJson(url, body, headers = {}) {
+function combineSignals(signal, timeoutMs) {
+  const timerSignal = AbortSignal.timeout(timeoutMs)
+  return signal ? AbortSignal.any([signal, timerSignal]) : timerSignal
+}
+
+function isTimeoutError(err) {
+  return err?.name === "TimeoutError" || err?.code === "ETIMEDOUT"
+}
+
+function awaitWithBudget(promise, remainingMs, signal) {
+  if (remainingMs == null && !signal) return promise
+  if (remainingMs != null && remainingMs <= 0) {
+    return Promise.reject(new DOMException("The operation timed out", "TimeoutError"))
+  }
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let timer = null
+    const cleanup = () => {
+      if (timer) clearTimeout(timer)
+      signal?.removeEventListener("abort", onAbort)
+    }
+    const onAbort = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+    }
+    if (remainingMs != null) {
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new DOMException("The operation timed out", "TimeoutError"))
+      }, remainingMs)
+      timer.unref?.()
+    }
+    signal?.addEventListener("abort", onAbort, { once: true })
+    promise.then(
+      (v) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(v)
+      },
+      (e) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(e)
+      },
+    )
+  })
+}
+
+async function postJson(url, body, headers = {}, timeoutMs = QQ_TIMEOUT, signal = undefined) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json", ...headers },
     body: JSON.stringify(body),
     redirect: "error",
-    signal: AbortSignal.timeout(QQ_TIMEOUT),
+    signal: combineSignals(signal, timeoutMs),
   })
   const parsed = await readJsonBody(res)
   return { res, parsed }
+}
+
+function pickCodeField(data) {
+  if (!data || typeof data !== "object") return undefined
+  for (const key of ["code", "errcode", "err_code", "StatusCode"]) {
+    const v = data[key]
+    if (v != null && v !== "") return v
+  }
+  return undefined
 }
 
 function qqMessageResult(res, parsed) {
@@ -191,7 +257,7 @@ function qqMessageResult(res, parsed) {
     return { ok: false, status, error: String(parsed.raw || res.statusText || `HTTP ${status}`).slice(0, 200) }
   }
   const data = parsed.data
-  const rawCode = data && typeof data === "object" ? (data.code ?? data.errcode ?? data.err_code ?? data.StatusCode) : undefined
+  const rawCode = pickCodeField(data)
   const hasCode = rawCode != null && rawCode !== ""
   const numCode = hasCode && typeof rawCode !== "boolean" ? Number(rawCode) : NaN
   const codeOk = !hasCode || numCode === 0 || numCode === 200
@@ -237,7 +303,9 @@ export async function qqAccessToken(c, failedToken = null) {
     try {
       ;({ res, parsed } = await postJson(tokenUrl, { appId, clientSecret: appSecret }))
     } catch (e) {
-      return { ok: false, error: String(e?.message ?? e).slice(0, 200) }
+      const out = { ok: false, error: String(e?.message ?? e).slice(0, 200) }
+      if (isTimeoutError(e)) out.timedOut = true
+      return out
     }
     if (!parsed.ok) return { ok: false, status: res.status, error: "invalid json response" }
     const data = parsed.data
@@ -285,6 +353,7 @@ function canFallbackFromMarkdown(res) {
 function cleanResult(res) {
   const out = { ok: !!res.ok }
   if (res.status != null) out.status = res.status
+  if (res.timedOut) out.timedOut = true
   if (res.error) out.error = String(res.error).slice(0, 200)
   return out
 }
@@ -292,20 +361,35 @@ function cleanResult(res) {
 // Send a message through QQ Official Bot API v2.
 // channel: { app_id/appId, app_secret/appSecret, scene, target, sandbox?, markdown?, sanitize_urls?, server?, is_wakeup? }
 // message: { title, body } or a plain string.
-// Never throws: returns { ok, status?, error? }.
-export async function sendQqBot(c, message = {}) {
+// opts: { timeoutMs?, signal? } overall time budget & cancellation.
+// Never throws: returns { ok, status?, timedOut?, error? }.
+export async function sendQqBot(c, message = {}, opts = {}) {
   try {
-    return await _sendQqBot(c, message)
+    return await _sendQqBot(c, message, opts)
   } catch (e) {
-    return { ok: false, error: String(e?.message ?? e).slice(0, 200) }
+    const out = { ok: false, error: String(e?.message ?? e).slice(0, 200) }
+    if (isTimeoutError(e)) out.timedOut = true
+    return out
   }
 }
 
-async function _sendQqBot(c, message = {}) {
+async function _sendQqBot(c, message = {}, opts = {}) {
   if (!c || typeof c !== "object") return { ok: false, error: "channel not configured" }
   const msg = typeof message === "string" ? { title: "", body: message } : message || {}
   const title = String(msg.title ?? "")
   const body = String(msg.body ?? "")
+  const signal = opts?.signal
+  const budgetMs = opts?.timeoutMs != null && Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : null
+  const deadline = budgetMs != null ? Date.now() + budgetMs : null
+  const remainingMs = () => (deadline == null ? null : deadline - Date.now())
+  const stepTimeoutMs = () => {
+    const left = remainingMs()
+    if (left == null) return QQ_TIMEOUT
+    if (left <= 0) throw new DOMException("The operation timed out", "TimeoutError")
+    return Math.min(QQ_TIMEOUT, left)
+  }
 
   const tokenUrlRes = resolveTokenUrl(pick(c, "token_url", "tokenUrl"))
   if (tokenUrlRes.error) return { ok: false, error: tokenUrlRes.error }
@@ -338,9 +422,20 @@ async function _sendQqBot(c, message = {}) {
   const postWithAuth = async (payload) => {
     let failedToken = null
     for (let attempt = 0; attempt < 2; attempt++) {
-      const auth = await qqAccessToken(c, failedToken)
-      if (!auth.ok) return { ok: false, status: auth.status, error: auth.error, authError: true }
-      const { res, parsed } = await postJson(`${base}${path}`, payload, { Authorization: `QQBot ${auth.token}` })
+      if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError")
+      const leftBeforeAuth = remainingMs()
+      if (leftBeforeAuth != null && leftBeforeAuth <= 0) {
+        throw new DOMException("The operation timed out", "TimeoutError")
+      }
+      const auth = await awaitWithBudget(qqAccessToken(c, failedToken), leftBeforeAuth, signal)
+      if (!auth.ok) return { ok: false, status: auth.status, timedOut: !!auth.timedOut, error: auth.error, authError: true }
+      const { res, parsed } = await postJson(
+        `${base}${path}`,
+        payload,
+        { Authorization: `QQBot ${auth.token}` },
+        stepTimeoutMs(),
+        signal,
+      )
       const out = qqMessageResult(res, parsed)
       if (out.ok) return { ok: true, status: out.status }
       const authFailed = out.status === 401 || (out.code != null && QQ_AUTH_CODES.has(out.code))
@@ -357,11 +452,13 @@ async function _sendQqBot(c, message = {}) {
     if (mdRes.ok || !canFallbackFromMarkdown(mdRes)) return cleanResult(mdRes)
     const plainRes = await postWithAuth({ msg_type: 0, content: plainText, ...wakeup })
     if (!plainRes.ok) {
-      return {
+      const out = {
         ok: false,
         status: plainRes.status,
         error: `markdown: ${mdRes.error || mdRes.status}; plain: ${plainRes.error || plainRes.status}`.slice(0, 200),
       }
+      if (plainRes.timedOut) out.timedOut = true
+      return out
     }
     return { ok: true, status: plainRes.status }
   }

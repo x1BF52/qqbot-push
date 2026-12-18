@@ -1,23 +1,26 @@
 {
   "name": "qqbot-push",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Standalone QQ Official Bot (QQ 开放平台机器人) push + one-click QR bind toolkit (zero dependencies)",
   "type": "module",
   "main": "./qqbot.mjs",
   "exports": {
     ".": "./qqbot.mjs",
     "./qr": "./qqbot-qr.mjs",
-    "./qr-matrix": "./qr-matrix.mjs"
+    "./qr-matrix": "./qr-matrix.mjs",
+    "./server": "./qqbot-server.mjs"
   },
   "bin": {
     "qqbot-login": "./qqbot-login.mjs",
-    "qqbot-send": "./qqbot-send.mjs"
+    "qqbot-send": "./qqbot-send.mjs",
+    "qqbot-server": "./qqbot-server.mjs"
   },
   "files": [
     "qqbot.mjs",
     "qqbot-qr.mjs",
     "qqbot-login.mjs",
     "qqbot-send.mjs",
+    "qqbot-server.mjs",
     "qr-matrix.mjs"
   ],
   "scripts": {

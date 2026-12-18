@@ -1,0 +1,36 @@
+{
+  "listen": "127.0.0.1:8787",
+  "default_channel": "default",
+  "max_body_bytes": 65536,
+  "max_message_chars": 4000,
+  "max_inflight": 20,
+  "send_timeout_ms": 15000,
+  "rate_limit": {
+    "per_minute": 20,
+    "burst": 5
+  },
+  "channels": {
+    "default": {
+      "push_token": "",
+      "app_id": "1900000001",
+      "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "scene": "c2c",
+      "target": "USER_OPENID",
+      "markdown": true,
+      "sanitize_urls": true
+    },
+    "ops": {
+      "push_token": "",
+      "app_id": "1900000001",
+      "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "scene": "group",
+      "target": "GROUP_OPENID",
+      "markdown": true,
+      "sanitize_urls": true,
+      "rate_limit": {
+        "per_minute": 10,
+        "burst": 3
+      }
+    }
+  }
+}

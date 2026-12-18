@@ -1,0 +1,434 @@
+// Node built-in test runner: node --test (Node >= 20.3)
+import { afterEach, test } from "node:test"
+import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { request as httpRequest } from "node:http"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { createWebhookServer, loadServerConfig, parseListen, parsePushBody } from "./qqbot-server.mjs"
+
+const testDir = dirname(fileURLToPath(import.meta.url))
+const tempDirs = []
+const servers = []
+
+function makeTempConfig(obj, filename = "server.json") {
+  const dir = mkdtempSync(join(tmpdir(), "qqbot-srv-"))
+  tempDirs.push(dir)
+  const file = join(dir, filename)
+  writeFileSync(file, JSON.stringify(obj, null, 2), "utf8")
+  return file
+}
+
+async function startServer(config, deps = {}) {
+  const srv = createWebhookServer(config, { logFn: () => {}, ...deps })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  servers.push(srv)
+  const { port } = srv.address()
+  return { srv, base: `http://127.0.0.1:${port}`, port }
+}
+
+afterEach(async () => {
+  while (servers.length) {
+    const s = servers.pop()
+    await s.beginShutdown(200)
+  }
+  while (tempDirs.length) {
+    rmSync(tempDirs.pop(), { recursive: true, force: true })
+  }
+})
+
+const validQq = { app_id: "1001", app_secret: "secret", scene: "c2c", target: "U1" }
+const tokDefault = "a".repeat(32)
+const tokOps = "b".repeat(32)
+
+test("loadServerConfig enforces mandatory auth and supports multi & single channel", () => {
+  assert.throws(() => loadServerConfig(makeTempConfig(validQq, "qqbot.json"), {}), /missing push_token/)
+  assert.throws(
+    () => loadServerConfig(makeTempConfig({ channels: { default: { ...validQq } } })),
+    /missing push_token/,
+  )
+  assert.throws(
+    () => loadServerConfig(makeTempConfig({ channels: {} })),
+    /at least one channel/,
+  )
+
+  const single = loadServerConfig(makeTempConfig(validQq, "qqbot.json"), { QQBOT_WEBHOOK_TOKEN: tokDefault })
+  assert.equal(single.channels.size, 1)
+  assert.equal(single.channels.has("default"), true)
+  assert.equal(single.channels.get("default").qqCfg.push_token, undefined)
+
+  const multi = loadServerConfig(
+    makeTempConfig({
+      channels: {
+        default: { ...validQq, push_token: tokDefault },
+        ops: { ...validQq, scene: "group", target: "G1", push_token: tokOps },
+      },
+    }),
+  )
+  assert.equal(multi.channels.size, 2)
+  assert.equal(multi.channels.get("ops").qqCfg.target, "G1")
+})
+
+test("loadServerConfig rejects non-string/placeholder tokens, duplicate names, missing default, and sanitizes JSON errors", () => {
+  for (const badTok of [true, 123456, { a: 1 }, ["x"]]) {
+    assert.throws(
+      () => loadServerConfig(makeTempConfig({ channels: { default: { ...validQq, push_token: badTok } } })),
+      /must be a string/,
+    )
+  }
+  for (const ph of ["REPLACE_WITH_OPENSSL_RAND_HEX_32", "changeme", "your_token"]) {
+    assert.throws(
+      () => loadServerConfig(makeTempConfig({ channels: { default: { ...validQq, push_token: ph } } })),
+      /placeholder/,
+    )
+  }
+  assert.throws(
+    () =>
+      loadServerConfig(
+        makeTempConfig({
+          channels: {
+            default: { ...validQq, push_token: tokDefault },
+            " default ": { ...validQq, push_token: tokOps },
+          },
+        }),
+      ),
+    /duplicate channel name/,
+  )
+  assert.throws(
+    () =>
+      loadServerConfig(
+        makeTempConfig({
+          default_channel: "missing",
+          channels: { ops: { ...validQq, push_token: tokOps } },
+        }),
+      ),
+    /default_channel/,
+  )
+
+  const dir = mkdtempSync(join(tmpdir(), "qqbot-badjson-"))
+  tempDirs.push(dir)
+  const badFile = join(dir, "bad.json")
+  writeFileSync(badFile, '{"app_secret":"SUPER_SECRET_XYZ", bad', "utf8")
+  try {
+    loadServerConfig(badFile)
+    assert.fail("should throw")
+  } catch (e) {
+    assert.equal(e.message, "config file contains invalid JSON")
+    assert.equal(e.message.includes("SUPER_SECRET_XYZ"), false)
+  }
+})
+
+test("parseListen validates host:port and IPv6", () => {
+  assert.deepEqual(parseListen("127.0.0.1:8787"), { host: "127.0.0.1", port: 8787 })
+  assert.deepEqual(parseListen("[::1]:9000"), { host: "::1", port: 9000 })
+  assert.throws(() => parseListen("localhost"), /invalid listen/)
+  assert.throws(() => parseListen("[]:8787"), /empty host/)
+  assert.throws(() => parseListen("127.0.0.1:99999"), /invalid listen port/)
+})
+
+test("parsePushBody extracts generic aliases, Uptime Kuma msg, text/plain, and rejects bad payloads", () => {
+  assert.deepEqual(parsePushBody('{"title":"T","body":"B"}', "application/json; charset=utf-8"), {
+    ok: true,
+    title: "T",
+    body: "B",
+  })
+  assert.deepEqual(parsePushBody('{"msg":"Service DOWN","heartbeat":{"status":0}}', "application/json"), {
+    ok: true,
+    title: "",
+    body: "Service DOWN",
+  })
+  assert.deepEqual(parsePushBody("  plain alert  ", "text/plain"), {
+    ok: true,
+    title: "",
+    body: "plain alert",
+  })
+  assert.equal(parsePushBody('{"unknown":123}', "application/json").status, 400)
+  assert.equal(parsePushBody("[]", "application/json").status, 400)
+  assert.equal(parsePushBody("{bad", "application/json").status, 400)
+  assert.equal(parsePushBody("a=1", "application/x-www-form-urlencoded").status, 415)
+  assert.equal(parsePushBody(JSON.stringify({ body: "x".repeat(20) }), "application/json", 10).status, 400)
+})
+
+test("health returns minimal {ok:true} without channels and rejects POST", async () => {
+  const cfg = loadServerConfig(makeTempConfig(validQq, "qqbot.json"), { QQBOT_WEBHOOK_TOKEN: tokDefault })
+  const { base } = await startServer(cfg)
+  const r1 = await fetch(`${base}/health`)
+  assert.equal(r1.status, 200)
+  assert.deepEqual(await r1.json(), { ok: true })
+  const r2 = await fetch(`${base}/health`, { method: "POST" })
+  assert.equal(r2.status, 405)
+})
+
+test("auth: uniform 401 for missing/wrong/conflicting token and unknown channel, per-channel isolation", async () => {
+  const sent = []
+  const cfg = loadServerConfig(
+    makeTempConfig({
+      channels: {
+        default: { ...validQq, push_token: tokDefault },
+        ops: { ...validQq, scene: "group", target: "G1", push_token: tokOps },
+      },
+    }),
+  )
+  const { base } = await startServer(cfg, {
+    sendFn: async (ch, msg) => {
+      sent.push({ ch, msg })
+      return { ok: true, status: 200 }
+    },
+  })
+
+  const post = (path, headers, body = '{"title":"Hi","body":"There"}') =>
+    fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body,
+    })
+
+  // Missing token
+  assert.equal((await post("/push", {})).status, 401)
+  // Query token ignored
+  assert.equal((await post(`/push?token=${tokDefault}`, {})).status, 401)
+  // Wrong token
+  assert.equal((await post("/push", { authorization: "Bearer wrong" })).status, 401)
+  // Unknown channel & prototype keys return identical 401
+  assert.equal((await post("/push/nonexistent", { authorization: `Bearer ${tokDefault}` })).status, 401)
+  assert.equal((await post("/push/__proto__", { authorization: `Bearer ${tokDefault}` })).status, 401)
+  assert.equal((await post("/push/constructor", { authorization: `Bearer ${tokDefault}` })).status, 401)
+  // Both Authorization and X-Push-Token rejected
+  assert.equal(
+    (await post("/push", { authorization: `Bearer ${tokDefault}`, "x-push-token": tokDefault })).status,
+    401,
+  )
+  // Cross-channel token rejected
+  assert.equal((await post("/push/ops", { authorization: `Bearer ${tokDefault}` })).status, 401)
+
+  // Valid Bearer & X-Push-Token + config injection ignored
+  const ok1 = await post(
+    "/push",
+    { authorization: `Bearer ${tokDefault}` },
+    JSON.stringify({
+      title: "T1",
+      body: "B1",
+      app_id: "EVIL",
+      server: "https://evil.example",
+      allow_custom_server: true,
+      target: "EVIL_TARGET",
+    }),
+  )
+  assert.equal(ok1.status, 200)
+  assert.deepEqual(await ok1.json(), { ok: true })
+  assert.equal(sent[0].ch.app_id, "1001")
+  assert.equal(sent[0].ch.target, "U1")
+  assert.equal(sent[0].ch.server, undefined)
+  assert.deepEqual(sent[0].msg, { title: "T1", body: "B1" })
+
+  const ok2 = await post("/push/ops", { "x-push-token": tokOps }, '{"msg":"kuma down"}')
+  assert.equal(ok2.status, 200)
+  assert.equal(sent[1].ch.target, "G1")
+  assert.deepEqual(sent[1].msg, { title: "", body: "kuma down" })
+})
+
+test("upstream result mapping: 200 business error -> 502, timeout -> 504", async () => {
+  let reply = { ok: false, status: 200, error: "code 11255" }
+  const cfg = loadServerConfig(makeTempConfig(validQq, "qqbot.json"), { QQBOT_WEBHOOK_TOKEN: tokDefault })
+  const { base } = await startServer(cfg, { sendFn: async () => reply })
+
+  const r1 = await fetch(`${base}/push`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${tokDefault}` },
+    body: '{"body":"hello"}',
+  })
+  assert.equal(r1.status, 502)
+
+  reply = { ok: false, timedOut: true, error: "The operation timed out" }
+  const r2 = await fetch(`${base}/push`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${tokDefault}` },
+    body: '{"body":"hello"}',
+  })
+  assert.equal(r2.status, 504)
+})
+
+test("oversized chunked body returns 413", async () => {
+  const cfg = loadServerConfig(
+    makeTempConfig({ max_body_bytes: 64, channels: { default: { ...validQq, push_token: tokDefault } } }),
+  )
+  const { port } = await startServer(cfg, { sendFn: async () => ({ ok: true }) })
+
+  const status = await new Promise((resolveStatus, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/push",
+        method: "POST",
+        headers: {
+          "content-type": "text/plain",
+          "transfer-encoding": "chunked",
+          authorization: `Bearer ${tokDefault}`,
+        },
+      },
+      (res) => {
+        res.resume()
+        res.on("end", () => resolveStatus(res.statusCode))
+      },
+    )
+    req.on("error", reject)
+    req.write("a".repeat(40))
+    req.write("b".repeat(40))
+    req.end()
+  })
+  assert.equal(status, 413)
+})
+
+test("rate limit returns 429 with Retry-After and maxInflight returns 503", async () => {
+  let now = 1_000_000
+  let markEntered
+  const firstEntered = new Promise((r) => {
+    markEntered = r
+  })
+  let releaseFirst
+  const holdFirst = new Promise((r) => {
+    releaseFirst = r
+  })
+  let calls = 0
+  const cfg = loadServerConfig(
+    makeTempConfig({
+      max_inflight: 1,
+      rate_limit: { per_minute: 60, burst: 2 },
+      channels: { default: { ...validQq, push_token: tokDefault } },
+    }),
+  )
+  const { base } = await startServer(cfg, {
+    nowFn: () => now,
+    sendFn: async () => {
+      calls++
+      if (calls === 1) {
+        markEntered()
+        await holdFirst
+      }
+      return { ok: true }
+    },
+  })
+
+  const send = () =>
+    fetch(`${base}/push`, {
+      method: "POST",
+      headers: { "content-type": "text/plain", authorization: `Bearer ${tokDefault}` },
+      body: "hi",
+    })
+
+  const p1 = send()
+  await firstEntered
+  // Second concurrent request hits maxInflight=1 -> 503 (does not consume rate limit token)
+  const rBusy = await send()
+  assert.equal(rBusy.status, 503)
+
+  releaseFirst()
+  assert.equal((await p1).status, 200)
+  // Second token in burst succeeds
+  assert.equal((await send()).status, 200)
+  // Third token exceeds burst=2 -> 429 with Retry-After
+  const r429 = await send()
+  assert.equal(r429.status, 429)
+  assert.ok(Number(r429.headers.get("retry-after")) >= 1)
+})
+
+test("logs never leak raw upstream error, token, or message body", async () => {
+  const logs = []
+  const cfg = loadServerConfig(makeTempConfig(validQq, "qqbot.json"), { QQBOT_WEBHOOK_TOKEN: tokDefault })
+  const { base } = await startServer(cfg, {
+    logFn: (line) => logs.push(line),
+    sendFn: async () => ({ ok: false, status: 400, error: "LEAKED_UPSTREAM_SECRET_123" }),
+  })
+  const r = await fetch(`${base}/push`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${tokDefault}` },
+    body: JSON.stringify({ title: "SECRET_TITLE", body: "SECRET_BODY" }),
+  })
+  assert.equal(r.status, 502)
+  assert.equal(logs.length, 1)
+  const joined = logs.join("\n")
+  assert.equal(joined.includes("LEAKED_UPSTREAM_SECRET_123"), false)
+  assert.equal(joined.includes(tokDefault), false)
+  assert.equal(joined.includes("SECRET_TITLE"), false)
+  assert.equal(joined.includes("SECRET_BODY"), false)
+  const parsed = JSON.parse(logs[0])
+  assert.equal(parsed.error, "upstream_failed")
+  assert.equal(parsed.upstream_status, 400)
+})
+
+test("beginShutdown aborts stuck in-flight request after drain timeout and rejects new requests", async () => {
+  let markEntered
+  const entered = new Promise((r) => {
+    markEntered = r
+  })
+  let aborted = false
+  const cfg = loadServerConfig(makeTempConfig(validQq, "qqbot.json"), { QQBOT_WEBHOOK_TOKEN: tokDefault })
+  const { srv, base } = await startServer(cfg, {
+    sendFn: async (_ch, _msg, opts) => {
+      markEntered()
+      await new Promise((r) => {
+        opts.signal?.addEventListener("abort", () => {
+          aborted = true
+          r()
+        })
+      })
+      return { ok: false, error: "aborted" }
+    },
+  })
+  const inflightReq = fetch(`${base}/push`, {
+    method: "POST",
+    headers: { "content-type": "text/plain", authorization: `Bearer ${tokDefault}` },
+    body: "hold",
+  }).catch(() => null)
+  await entered
+  await srv.beginShutdown(30)
+  await inflightReq
+  assert.equal(aborted, true)
+})
+
+test("client disconnect aborts upstream sendFn signal", async () => {
+  let markEntered
+  const entered = new Promise((r) => {
+    markEntered = r
+  })
+  let markAborted
+  const abortedPromise = new Promise((r) => {
+    markAborted = r
+  })
+  const cfg = loadServerConfig(makeTempConfig(validQq, "qqbot.json"), { QQBOT_WEBHOOK_TOKEN: tokDefault })
+  const { port } = await startServer(cfg, {
+    sendFn: async (_ch, _msg, opts) => {
+      markEntered()
+      opts.signal?.addEventListener("abort", () => markAborted(true), { once: true })
+      await abortedPromise
+      return { ok: false, error: "aborted" }
+    },
+  })
+  const req = httpRequest({
+    host: "127.0.0.1",
+    port,
+    path: "/push",
+    method: "POST",
+    headers: { "content-type": "text/plain", authorization: `Bearer ${tokDefault}` },
+  })
+  req.on("error", () => {})
+  req.end("hello")
+  await entered
+  req.destroy()
+  assert.equal(await abortedPromise, true)
+})
+
+test("CLI rejects missing --config and unknown flags", () => {
+  for (const args of [[], ["--unknown"], ["--config"]]) {
+    let status = 0
+    try {
+      execFileSync(process.execPath, ["./qqbot-server.mjs", ...args], { stdio: "pipe", cwd: testDir })
+    } catch (e) {
+      status = e.status
+    }
+    assert.equal(status, 2, `args ${args.join(" ")} should exit 2`)
+  }
+})

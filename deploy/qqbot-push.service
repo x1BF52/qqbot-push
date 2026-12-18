@@ -1,0 +1,26 @@
+[Unit]
+Description=qqbot-push Webhook to QQ Official Bot Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qqbot
+Group=qqbot
+WorkingDirectory=/opt/qqbot-push/node
+# Optional: when using single-channel qqbot.json, put QQBOT_WEBHOOK_TOKEN=... in /etc/qqbot-push/env (mode 0600).
+EnvironmentFile=-/etc/qqbot-push/env
+ExecStart=/usr/bin/node /opt/qqbot-push/node/qqbot-server.mjs --config /etc/qqbot-push/server.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=25
+
+# Basic hardening
+NoNewPrivileges=yes
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/qqbot-push /etc/qqbot-push
+
+[Install]
+WantedBy=multi-user.target
