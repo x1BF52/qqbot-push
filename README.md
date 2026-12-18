@@ -35,7 +35,8 @@ qqbot-push/
 │   ├── qqbot-server.test.mjs # Webhook 转发服务测试
 │   └── package.json
 ├── deploy/
-│   └── qqbot-push.service   # Debian / systemd 常驻服务示例
+│   ├── qqbot-push.service   # Debian / systemd 常驻服务示例
+│   └── qqbot-push.openrc    # Alpine / OpenRC 常驻服务示例
 ├── examples/
 │   ├── qqbot.json.example   # 单通道配置示例
 │   ├── server.json.example  # 多通道 Webhook 服务配置示例
@@ -179,6 +180,25 @@ sudo journalctl -u qqbot-push -f
 ```
 
 > 默认仅监听 `127.0.0.1:8787`。如需跨机器调用，请通过 Caddy / Nginx / Cloudflare Tunnel 提供 HTTPS 反代。
+
+### Alpine / OpenRC 部署
+
+```sh
+apk add --no-cache nodejs
+addgroup -S qqbot && adduser -S -D -H -G qqbot -s /sbin/nologin qqbot
+install -d -m 0755 /opt/qqbot-push/node
+install -d -m 0750 -o root -g qqbot /etc/qqbot-push
+install -m 0644 node/qqbot.mjs /opt/qqbot-push/node/qqbot.mjs
+install -m 0755 node/qqbot-server.mjs /opt/qqbot-push/node/qqbot-server.mjs
+# 先以 0640 创建配置文件再编辑，避免明文凭据暴露窗口
+install -m 0640 -o root -g qqbot examples/server.json.example /etc/qqbot-push/server.json
+vi /etc/qqbot-push/server.json   # 为每个通道填入独立随机 push_token（openssl rand -hex 32）及 QQ 凭据
+install -m 0755 deploy/qqbot-push.openrc /etc/init.d/qqbot-push
+rc-update add qqbot-push default && rc-service qqbot-push start
+tail -f /var/log/qqbot-push.log
+```
+
+> 若复用单通道 `qqbot.json`，可在 `/etc/conf.d/qqbot-push`（权限 `0600`）中设置 `cfgfile="/etc/qqbot-push/qqbot.json"` 和 `export QQBOT_WEBHOOK_TOKEN="..."`。
 
 ## 配置字段
 
