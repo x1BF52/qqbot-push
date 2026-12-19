@@ -7,6 +7,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto"
 import { readFileSync, realpathSync } from "node:fs"
 import { createServer } from "node:http"
 import { createServer as createHttpsServer } from "node:https"
+import { createSecureContext } from "node:tls"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { sendQqBot, usable } from "./qqbot.mjs"
@@ -18,7 +19,7 @@ export const DEFAULT_MAX_INFLIGHT = 20
 export const DEFAULT_SEND_TIMEOUT_MS = 15_000
 export const DEFAULT_RATE_PER_MINUTE = 20
 export const DEFAULT_RATE_BURST = 5
-const SERVER_VERSION = "0.3.0"
+const SERVER_VERSION = "0.4.0"
 
 function sha256Buf(text) {
   return createHash("sha256").update(String(text), "utf8").digest()
@@ -156,6 +157,11 @@ export function loadServerConfig(filePath, env = process.env) {
       }
     } catch {
       throw new Error("failed to read tls cert or key file")
+    }
+    try {
+      createSecureContext({ cert: tls.cert, key: tls.key, minVersion: "TLSv1.2" })
+    } catch {
+      throw new Error("invalid tls cert or key")
     }
   }
 
@@ -316,7 +322,7 @@ export function createWebhookServer(config, deps = {}) {
   let shuttingDown = false
   const activeControllers = new Set()
 
-  const logEvent = (reqId, channel, status, startedAt, errCode = "", upstreamStatus = null) => {
+  const logEvent = (reqId, channel, status, startedAt, errCode = "", upstreamStatus = null, qqCode = null) => {
     const entry = {
       ts: new Date(nowFn()).toISOString(),
       req_id: reqId,
@@ -328,17 +334,22 @@ export function createWebhookServer(config, deps = {}) {
     if (typeof upstreamStatus === "number" && Number.isFinite(upstreamStatus)) {
       entry.upstream_status = upstreamStatus
     }
+    if (typeof qqCode === "number" && Number.isInteger(qqCode)) {
+      entry.qq_code = qqCode
+    }
     logFn(JSON.stringify(entry))
   }
 
   const requestHandler = async (req, res) => {
     const startedAt = nowFn()
     const reqId = randomUUID().slice(0, 8)
+    const reply = (status, obj, extraHeaders = {}) =>
+      sendJson(res, status, obj, { "x-request-id": reqId, ...extraHeaders })
     let urlObj
     try {
       urlObj = new URL(req.url || "/", "http://localhost")
     } catch {
-      sendJson(res, 400, { ok: false, error: "bad request" })
+      reply(400, { ok: false, error: "bad request" })
       logEvent(reqId, "", 400, startedAt, "bad url")
       return
     }
@@ -346,10 +357,10 @@ export function createWebhookServer(config, deps = {}) {
     const pathname = urlObj.pathname
     if (pathname === "/health") {
       if (req.method !== "GET") {
-        sendJson(res, 405, { ok: false, error: "method not allowed" }, { allow: "GET" })
+        reply(405, { ok: false, error: "method not allowed" }, { allow: "GET" })
         return
       }
-      sendJson(res, 200, { ok: true })
+      reply(200, { ok: true })
       return
     }
 
@@ -359,22 +370,22 @@ export function createWebhookServer(config, deps = {}) {
     } else if (pathname.startsWith("/push/")) {
       const rest = pathname.slice("/push/".length)
       if (!rest || rest.includes("/")) {
-        sendJson(res, 404, { ok: false, error: "not found" })
+        reply(404, { ok: false, error: "not found" })
         return
       }
       try {
         channelName = decodeURIComponent(rest)
       } catch {
-        sendJson(res, 400, { ok: false, error: "invalid channel encoding" })
+        reply(400, { ok: false, error: "invalid channel encoding" })
         return
       }
     } else {
-      sendJson(res, 404, { ok: false, error: "not found" })
+      reply(404, { ok: false, error: "not found" })
       return
     }
 
     if (req.method !== "POST") {
-      sendJson(res, 405, { ok: false, error: "method not allowed" }, { allow: "POST" })
+      reply(405, { ok: false, error: "method not allowed" }, { allow: "POST" })
       return
     }
 
@@ -382,7 +393,7 @@ export function createWebhookServer(config, deps = {}) {
     const auth = extractAuthToken(req)
     const channel = config.channels.get(channelName)
     if (!auth.ok || !channel || !tokenEquals(auth.token, channel.tokenDigest)) {
-      sendJson(res, 401, { ok: false, error: "unauthorized" })
+      reply(401, { ok: false, error: "unauthorized" })
       logEvent(reqId, channel ? channelName : "unknown", 401, startedAt, "unauthorized")
       return
     }
@@ -390,14 +401,14 @@ export function createWebhookServer(config, deps = {}) {
     // Content-Type check before reading body or consuming quota.
     const media = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase()
     if (media !== "application/json" && media !== "text/plain") {
-      sendJson(res, 415, { ok: false, error: "unsupported media type" })
+      reply(415, { ok: false, error: "unsupported media type" })
       logEvent(reqId, channelName, 415, startedAt, "unsupported media type")
       return
     }
 
     // Global shutdown / concurrency guard before consuming per-channel rate quota.
     if (shuttingDown || inFlight >= config.maxInflight) {
-      sendJson(res, 503, { ok: false, error: "service busy" })
+      reply(503, { ok: false, error: "service busy" })
       logEvent(reqId, channelName, 503, startedAt, shuttingDown ? "shutting down" : "max inflight")
       return
     }
@@ -405,7 +416,7 @@ export function createWebhookServer(config, deps = {}) {
     // Per-channel token bucket rate limit after auth succeeds.
     const rl = buckets.get(channelName).take()
     if (!rl.allowed) {
-      sendJson(res, 429, { ok: false, error: "rate limit exceeded" }, { "retry-after": String(rl.retryAfterSec) })
+      reply(429, { ok: false, error: "rate limit exceeded" }, { "retry-after": String(rl.retryAfterSec) })
       logEvent(reqId, channelName, 429, startedAt, "rate limited")
       return
     }
@@ -424,18 +435,18 @@ export function createWebhookServer(config, deps = {}) {
         rawBody = await readBodyLimited(req, config.maxBodyBytes)
       } catch (e) {
         if (e?.code === "PAYLOAD_TOO_LARGE") {
-          sendJson(res, 413, { ok: false, error: "payload too large" }, { connection: "close" })
+          reply(413, { ok: false, error: "payload too large" }, { connection: "close" })
           logEvent(reqId, channelName, 413, startedAt, "payload_too_large")
           return
         }
-        sendJson(res, 400, { ok: false, error: "failed to read request body" })
+        reply(400, { ok: false, error: "failed to read request body" })
         logEvent(reqId, channelName, 400, startedAt, "read_error")
         return
       }
 
       const parsed = parsePushBody(rawBody, req.headers["content-type"], config.maxMessageChars)
       if (!parsed.ok) {
-        sendJson(res, parsed.status, { ok: false, error: parsed.error })
+        reply(parsed.status, { ok: false, error: parsed.error })
         logEvent(reqId, channelName, parsed.status, startedAt, "invalid_payload")
         return
       }
@@ -446,14 +457,14 @@ export function createWebhookServer(config, deps = {}) {
         { timeoutMs: config.sendTimeoutMs, signal: ac.signal },
       )
       if (result?.ok) {
-        sendJson(res, 200, { ok: true })
+        reply(200, { ok: true })
         logEvent(reqId, channelName, 200, startedAt)
       } else if (result?.timedOut) {
-        sendJson(res, 504, { ok: false, error: "upstream timeout" })
-        logEvent(reqId, channelName, 504, startedAt, "upstream_timeout", result?.status)
+        reply(504, { ok: false, error: "upstream timeout" })
+        logEvent(reqId, channelName, 504, startedAt, "upstream_timeout", result?.status, result?.code)
       } else {
-        sendJson(res, 502, { ok: false, error: "upstream delivery failed" })
-        logEvent(reqId, channelName, 502, startedAt, "upstream_failed", result?.status)
+        reply(502, { ok: false, error: "upstream delivery failed" })
+        logEvent(reqId, channelName, 502, startedAt, "upstream_failed", result?.status, result?.code)
       }
     } finally {
       res.removeListener("close", onClose)
@@ -498,11 +509,12 @@ function requireValue(argv, i, flag) {
 }
 
 function parseCliArgs(argv) {
-  const args = { config: "", listen: "" }
+  const args = { config: "", listen: "", check: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === "--config") args.config = requireValue(argv, i++, a)
     else if (a === "--listen") args.listen = requireValue(argv, i++, a)
+    else if (a === "--check") args.check = true
     else if (a === "-v" || a === "--version") {
       console.log(`qqbot-server ${SERVER_VERSION}`)
       process.exit(0)
@@ -512,6 +524,7 @@ function parseCliArgs(argv) {
           "Usage: node qqbot-server.mjs --config <file> [options]",
           "  --config <file>       Server config JSON (server.json or single-channel qqbot.json)",
           `  --listen <host:port>  Override listen address (default: ${DEFAULT_LISTEN})`,
+          "  --check               Validate config and exit without starting the server",
           "  -v, --version         Print version",
           "  -h, --help            Show help",
           "",
@@ -558,6 +571,14 @@ async function main() {
     }
   }
 
+  const scheme = config.tls ? "https" : "http"
+  if (args.check) {
+    console.log(
+      `config ok: ${scheme}://${addr.host}:${addr.port} (${config.channels.size} channel(s), default=${config.defaultChannel})`,
+    )
+    process.exit(0)
+  }
+
   const server = createWebhookServer(config)
   let stopping = false
   const drainMs = config.sendTimeoutMs + 2_000
@@ -571,7 +592,6 @@ async function main() {
   process.on("SIGINT", () => handleSignal("SIGINT"))
   process.on("SIGTERM", () => handleSignal("SIGTERM"))
 
-  const scheme = config.tls ? "https" : "http"
   server.listen(addr.port, addr.host, () => {
     console.error(
       `qqbot-server ${SERVER_VERSION} listening on ${scheme}://${addr.host}:${addr.port} (${config.channels.size} channel(s))`,

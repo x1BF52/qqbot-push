@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 QQ_TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 QQ_TOKEN_HOSTS = {"api.bot.qq.com", "bots.qq.com"}
@@ -576,6 +576,9 @@ def _clean_result(res: dict) -> dict:
     out: dict = {"ok": bool(res.get("ok"))}
     if res.get("status") is not None:
         out["status"] = res.get("status")
+    num_code = _code_to_int(res.get("code"))
+    if num_code is not None:
+        out["code"] = num_code
     if res.get("error"):
         out["error"] = str(res.get("error"))[:200]
     return out
@@ -677,11 +680,18 @@ def send_qq_bot(
         if not plain_res.get("ok"):
             md_error = md_res.get("error") or md_res.get("status")
             plain_error = plain_res.get("error") or plain_res.get("status")
-            return {
+            out: dict = {
                 "ok": False,
                 "status": plain_res.get("status"),
                 "error": f"markdown: {md_error}; plain: {plain_error}"[:200],
             }
+            plain_code = _code_to_int(plain_res.get("code"))
+            md_code = _code_to_int(md_res.get("code"))
+            if plain_code is not None:
+                out["code"] = plain_code
+            elif md_code is not None:
+                out["code"] = md_code
+            return out
         return {"ok": True, "status": plain_res.get("status")}
 
     payload = {"msg_type": 0, "content": plain_text, **wakeup} if is_v2 else {"content": raw_text, **wakeup}

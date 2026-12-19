@@ -69,12 +69,13 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
 日常管理（安装后直接运行 qqbot-push 即可打开交互菜单）:
   qqbot-push              已安装时打开交互菜单；未安装时执行安装
   qqbot-push update       更新程序代码（保留配置）
-  qqbot-push bind         扫码绑定 / 重新绑定 QQ 官方机器人（自动启用自启并重启）
+  qqbot-push bind [通道]  扫码绑定 / 重新绑定 QQ 官方机器人（默认 default 通道）
   qqbot-push restart      启动或重启后台服务
   qqbot-push stop         停止后台服务
   qqbot-push status       查看服务运行状态
+  qqbot-push doctor       全面自检（配置/服务/证书/健康接口，不发消息）
   qqbot-push log          查看最近 30 条日志
-  qqbot-push test         发送一条测试推送到 default 通道
+  qqbot-push test [通道]  发送一条测试推送（默认 default 通道）
   qqbot-push token        查看已配置通道的 push_token
   qqbot-push tls          配置或关闭 HTTPS（外置证书 / 自签证书）
   qqbot-push uninstall    卸载程序与服务（加 --purge 一并删除已知配置文件）
@@ -95,13 +96,21 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
 EOF
 }
 
+TARGET_CHANNEL=""
+LAST_CONFIG_ERR=""
+STAGED_NODE_OLD=""
+
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    install|update|uninstall|bind|restart|start|stop|status|log|logs|test|token|tls|menu)
+    install|update|uninstall|bind|restart|start|stop|status|doctor|log|logs|test|token|tls|menu)
       MODE="$1"
       [[ "$MODE" == "start" ]] && MODE="restart"
       [[ "$MODE" == "logs" ]] && MODE="log"
       shift
+      if [[ ("$MODE" == "bind" || "$MODE" == "test") && $# -gt 0 && "$1" != -* ]]; then
+        TARGET_CHANNEL="$1"
+        shift
+      fi
       ;;
   esac
 fi
@@ -463,6 +472,7 @@ install_files() {
     install -m "$mode" "$src/node/$f" "$node_new/$f" || { rm -rf "$node_new"; return 1; }
   done
 
+  STAGED_NODE_OLD=""
   if [[ -d "$INSTALL_DIR/node" ]]; then
     local node_old="$INSTALL_DIR/.node.old.$$"
     rm -rf "$node_old"
@@ -472,7 +482,8 @@ install_files() {
       rm -rf "$node_new"
       return 1
     fi
-    rm -rf "$node_old"
+    # Defer removal until service startup/verification succeeds (caller cleans up or rolls back).
+    STAGED_NODE_OLD="$node_old"
   else
     mv "$node_new" "$INSTALL_DIR/node" || { rm -rf "$node_new"; return 1; }
   fi
@@ -566,13 +577,15 @@ write_config_atomic() {
 
 merge_bound_into_config() {
   local bound_file="$1"
+  local target_ch="${2:-}"
   local cfg_file="$CONFIG_DIR/server.json"
   ensure_tmp || return 1
   local merged
   merged="$(mktemp "$TMP_DIR/merged.XXXXXX")" || return 1
   chmod 0600 "$merged" || { rm -f "$merged"; return 1; }
-  if ! QQBOT_CFG="$cfg_file" QQBOT_BOUND="$bound_file" node <<'NODE' > "$merged"
+  if ! QQBOT_CFG="$cfg_file" QQBOT_BOUND="$bound_file" QQBOT_CH="$target_ch" node <<'NODE' > "$merged"
 const fs = require("node:fs");
+const crypto = require("node:crypto");
 let cfg;
 try {
   cfg = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
@@ -590,10 +603,13 @@ if (!cfg.channels || typeof cfg.channels !== "object" || Array.isArray(cfg.chann
 }
 const b = JSON.parse(fs.readFileSync(process.env.QQBOT_BOUND, "utf8"));
 const rawDef = cfg.default_channel ?? cfg.defaultChannel;
-const defName = (typeof rawDef === "string" && rawDef.trim()) || "default";
-const cur = (cfg.channels[defName] && typeof cfg.channels[defName] === "object") ? cfg.channels[defName] : {};
-cfg.channels[defName] = {
+const chName = (process.env.QQBOT_CH || "").trim() || (typeof rawDef === "string" && rawDef.trim()) || "default";
+const cur = (cfg.channels[chName] && typeof cfg.channels[chName] === "object") ? cfg.channels[chName] : {};
+const existingTok = cur.push_token ?? cur.pushToken;
+const pushToken = (typeof existingTok === "string" && existingTok.trim()) ? existingTok : crypto.randomBytes(32).toString("hex");
+cfg.channels[chName] = {
   ...cur,
+  push_token: pushToken,
   app_id: b.app_id || "",
   app_secret: b.app_secret || "",
   scene: "c2c",
@@ -617,6 +633,11 @@ NODE
 
 do_bind() {
   local auto_restart="${1:-1}"
+  local target_ch="${2:-$TARGET_CHANNEL}"
+  if [[ -n "$target_ch" && ! "$target_ch" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    err "无效的通道名: $target_ch（仅允许字母、数字、.、_、-）"
+    return 1
+  fi
   if ! is_installed; then
     err "尚未安装 qqbot-push，请先执行安装。"
     return 1
@@ -625,6 +646,35 @@ do_bind() {
   if [[ ! -f "$cfg_file" ]]; then
     err "未找到配置文件: $cfg_file"
     return 1
+  fi
+  # Warn before overwriting a non-c2c channel (explicit scene or inferred from group/channel/guild fields)
+  local cur_scene=""
+  cur_scene="$(QQBOT_CFG="$cfg_file" QQBOT_CH="$target_ch" node -e '
+    const fs = require("node:fs");
+    try {
+      const c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
+      const rawDef = c.default_channel ?? c.defaultChannel;
+      const name = (process.env.QQBOT_CH || "").trim() || (typeof rawDef === "string" && rawDef.trim()) || "default";
+      const ch = c.channels && c.channels[name];
+      if (!ch || typeof ch !== "object") process.exit(0);
+      let s = String(ch.scene ?? ch.target_type ?? ch.targetType ?? "").trim().toLowerCase();
+      if (!s) {
+        if (String(ch.group_openid ?? ch.groupOpenid ?? "").trim()) s = "group";
+        else if (String(ch.channel_id ?? ch.channelId ?? "").trim()) s = "channel";
+        else if (String(ch.guild_id ?? ch.guildId ?? "").trim()) s = "dms";
+      }
+      if (s) process.stdout.write(s);
+    } catch {}
+  ' 2>/dev/null || true)"
+  if [[ -n "$cur_scene" && "$cur_scene" != "c2c" ]]; then
+    warn "目标通道当前场景为 ${cur_scene}，扫码绑定会将其改为单聊 (c2c)。"
+    if [[ -t 0 ]]; then
+      read -r -p "确认覆盖为单聊 (c2c)？[y/N] " ans || ans="n"
+      if [[ ! "$ans" =~ ^[Yy]$ ]]; then
+        info "已取消绑定，原通道未改动。"
+        return 0
+      fi
+    fi
   fi
   ensure_tmp || return 1
   local bound
@@ -635,13 +685,13 @@ do_bind() {
     warn "已取消绑定，配置未改动。"
     return 1
   fi
-  if ! merge_bound_into_config "$bound"; then
+  if ! merge_bound_into_config "$bound" "$target_ch"; then
     rm -f "$bound"
     err "写入 $cfg_file 失败，原配置未改动。"
     return 1
   fi
   rm -f "$bound"
-  ok "已更新配置: $cfg_file"
+  ok "已更新配置: $cfg_file${target_ch:+ (通道: $target_ch)}"
   if [[ "$auto_restart" -eq 1 && "$(id -u)" -eq 0 && "$NO_SERVICE" -eq 0 ]]; then
     enable_and_restart_service || return 1
   fi
@@ -738,13 +788,40 @@ NODE
 
 config_is_ready() {
   local cfg_file="$CONFIG_DIR/server.json"
-  [[ -f "$cfg_file" ]] || return 1
-  QQBOT_MOD="$INSTALL_DIR/node/qqbot-server.mjs" QQBOT_CFG="$cfg_file" \
-    node --input-type=module -e '
-      import { pathToFileURL } from "node:url";
-      const { loadServerConfig } = await import(pathToFileURL(process.env.QQBOT_MOD).href);
-      loadServerConfig(process.env.QQBOT_CFG);
-    ' >/dev/null 2>&1
+  LAST_CONFIG_ERR=""
+  if [[ ! -f "$cfg_file" ]]; then
+    LAST_CONFIG_ERR="未找到配置文件: $cfg_file"
+    return 1
+  fi
+  local out=""
+  if out="$(node "$INSTALL_DIR/node/qqbot-server.mjs" --check --config "$cfg_file" 2>&1)"; then
+    return 0
+  fi
+  LAST_CONFIG_ERR="${out%%$'\n'*}"
+  return 1
+}
+
+render_deploy_template() {
+  local tpl="$1" dst="$2" mode="$3" node_bin="$4" cfg_file="$5"
+  if [[ ! -f "$tpl" ]]; then
+    err "缺少服务模板文件: $tpl"
+    return 1
+  fi
+  QQBOT_TPL="$tpl" QQBOT_DST="$dst" QQBOT_NODE="$node_bin" \
+  QQBOT_DIR="$INSTALL_DIR" QQBOT_CFG_DIR="$CONFIG_DIR" QQBOT_CFG="$cfg_file" QQBOT_USER="$SERVICE_USER" \
+  node -e '
+    const fs = require("node:fs");
+    let s = fs.readFileSync(process.env.QQBOT_TPL, "utf8");
+    s = s.replaceAll("/usr/bin/node", process.env.QQBOT_NODE);
+    s = s.replaceAll("/opt/qqbot-push", process.env.QQBOT_DIR);
+    s = s.replaceAll("/etc/qqbot-push/server.json", process.env.QQBOT_CFG);
+    s = s.replaceAll("/etc/qqbot-push", process.env.QQBOT_CFG_DIR);
+    s = s.replaceAll("User=qqbot", "User=" + process.env.QQBOT_USER);
+    s = s.replaceAll("Group=qqbot", "Group=" + process.env.QQBOT_USER);
+    s = s.replaceAll("qqbot:qqbot", process.env.QQBOT_USER + ":" + process.env.QQBOT_USER);
+    fs.writeFileSync(process.env.QQBOT_DST, s, "utf8");
+  ' || return 1
+  chmod "$mode" "$dst" || return 1
 }
 
 enable_and_restart_service() {
@@ -787,6 +864,7 @@ enable_and_restart_service() {
 }
 
 install_service() {
+  local action="${1:-install}"
   if [[ "$NO_SERVICE" -eq 1 ]]; then
     warn "已指定 --no-service，跳过系统服务注册。"
     return 0
@@ -804,81 +882,30 @@ install_service() {
 
   if [[ "$init_sys" == "systemd" ]]; then
     ensure_service_user || return 1
-    cat <<EOF > /etc/systemd/system/qqbot-push.service
-[Unit]
-Description=qqbot-push Webhook to QQ Official Bot Relay
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=${SERVICE_USER}
-Group=${SERVICE_USER}
-WorkingDirectory=${INSTALL_DIR}/node
-EnvironmentFile=-${CONFIG_DIR}/env
-ExecStart=${node_bin} ${INSTALL_DIR}/node/qqbot-server.mjs --config ${cfg_file}
-Restart=on-failure
-RestartSec=3
-TimeoutStopSec=25
-NoNewPrivileges=yes
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=true
-ReadOnlyPaths=${INSTALL_DIR} ${CONFIG_DIR}
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    chmod 0644 /etc/systemd/system/qqbot-push.service
+    render_deploy_template "$INSTALL_DIR/deploy/qqbot-push.service" /etc/systemd/system/qqbot-push.service 0644 "$node_bin" "$cfg_file" || return 1
     systemctl daemon-reload
     if config_is_ready; then
       enable_and_restart_service || return 1
-    else
+    elif [[ "$action" == "update" ]]; then
+      err "新版配置校验失败（${LAST_CONFIG_ERR}），中止更新。"
+      return 1
+    elif [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
       warn "尚未填写 QQ 凭据，服务暂未启动。运行 qqbot-push bind 完成绑定。"
+    else
+      warn "配置未通过校验（${LAST_CONFIG_ERR}），服务暂未启动。"
     fi
   elif [[ "$init_sys" == "openrc" ]]; then
     ensure_service_user || return 1
-    cat <<EOF > /etc/init.d/qqbot-push
-#!/sbin/openrc-run
-
-name="qqbot-push"
-description="qqbot-push Webhook to QQ Official Bot Relay"
-
-: "\${cfgfile:=${cfg_file}}"
-: "\${command_user:=${SERVICE_USER}:${SERVICE_USER}}"
-: "\${output_log:=/var/log/qqbot-push.log}"
-: "\${error_log:=/var/log/qqbot-push.log}"
-: "\${retry:=TERM/25/KILL/5}"
-
-supervisor="supervise-daemon"
-command="${node_bin}"
-command_args="${INSTALL_DIR}/node/qqbot-server.mjs --config \${cfgfile}"
-[ -n "\${listen:-}" ] && command_args="\${command_args} --listen \${listen}"
-directory="${INSTALL_DIR}/node"
-pidfile="/run/\${RC_SVCNAME}.pid"
-respawn_delay=3
-respawn_max=10
-respawn_period=60
-umask=0027
-
-depend() {
-	need net
-	after firewall
-}
-
-start_pre() {
-	if [ ! -f "\${cfgfile}" ]; then
-		eerror "Config file not found: \${cfgfile}"
-		return 1
-	fi
-	checkpath -f -m 0640 -o "\${command_user}" "\${output_log}" "\${error_log}"
-}
-EOF
-    chmod 0755 /etc/init.d/qqbot-push
+    render_deploy_template "$INSTALL_DIR/deploy/qqbot-push.openrc" /etc/init.d/qqbot-push 0755 "$node_bin" "$cfg_file" || return 1
     if config_is_ready; then
       enable_and_restart_service || return 1
-    else
+    elif [[ "$action" == "update" ]]; then
+      err "新版配置校验失败（${LAST_CONFIG_ERR}），中止更新。"
+      return 1
+    elif [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
       warn "尚未填写 QQ 凭据，服务暂未启动。运行 qqbot-push bind 完成绑定。"
+    else
+      warn "配置未通过校验（${LAST_CONFIG_ERR}），服务暂未启动。"
     fi
   else
     warn "未检测到 systemd 或 OpenRC，跳过系统服务注册。可手动启动：qqbot-server --config $cfg_file"
@@ -986,6 +1013,7 @@ NODE
 }
 
 do_test() {
+  local target_ch="${1:-$TARGET_CHANNEL}"
   local cfg_file="$CONFIG_DIR/server.json"
   if [[ ! -f "$cfg_file" ]]; then
     err "未找到配置文件: $cfg_file"
@@ -996,21 +1024,32 @@ do_test() {
   scheme="$(effective_scheme)"
   tls_cert="$(read_cfg_tls_cert)"
   if ! config_is_ready; then
-    err "配置尚未完成，请先运行 qqbot-push bind。"
+    if [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
+      err "QQ 凭据尚未配置完整，请先运行 qqbot-push bind。"
+    else
+      err "配置校验失败: ${LAST_CONFIG_ERR}"
+    fi
     return 1
   fi
-  info "正在向 ${scheme}://${listen}/push 发送测试消息…"
+  local path_suffix="/push"
+  [[ -n "$target_ch" ]] && path_suffix="/push/${target_ch}"
+  info "正在向 ${scheme}://${listen}${path_suffix} 发送测试消息…"
   local -a extra_env=()
   if [[ "$scheme" == "https" && -n "$tls_cert" && -r "$tls_cert" ]]; then
     extra_env=(NODE_EXTRA_CA_CERTS="$tls_cert")
   fi
-  env "${extra_env[@]}" QQBOT_CFG="$cfg_file" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" node <<'NODE'
+  env "${extra_env[@]}" QQBOT_CFG="$cfg_file" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" QQBOT_CH="$target_ch" node <<'NODE'
 const fs = require("node:fs");
 const c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
 const rawDef = c.default_channel ?? c.defaultChannel;
-const defName = (typeof rawDef === "string" && rawDef.trim()) || "default";
-const ch = c.channels && typeof c.channels === "object" ? c.channels[defName] : c;
-const token = ch ? (ch.push_token ?? ch.pushToken ?? (!c.channels ? process.env.QQBOT_WEBHOOK_TOKEN : "")) : "";
+const reqCh = (process.env.QQBOT_CH || "").trim();
+const chName = reqCh || (typeof rawDef === "string" && rawDef.trim()) || "default";
+const ch = c.channels && typeof c.channels === "object" ? c.channels[chName] : (reqCh ? null : c);
+if (!ch) {
+  console.error(`未找到通道: ${chName}`);
+  process.exit(1);
+}
+const token = ch.push_token ?? ch.pushToken ?? (!c.channels ? process.env.QQBOT_WEBHOOK_TOKEN : "");
 if (typeof token !== "string" || !token.trim()) {
   console.error("缺少 push_token，无法发起测试。");
   process.exit(1);
@@ -1020,10 +1059,11 @@ let target = String(process.env.QQBOT_LISTEN || "127.0.0.1:7319").trim();
 if (target.startsWith("0.0.0.0:")) target = "127.0.0.1:" + target.slice("0.0.0.0:".length);
 else if (target.startsWith("[::]:")) target = "[::1]:" + target.slice("[::]:".length);
 else if (target.startsWith("*:")) target = "127.0.0.1:" + target.slice(2);
+const path = reqCh ? `/push/${encodeURIComponent(reqCh)}` : "/push";
 const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
 (async () => {
   try {
-    const res = await fetch(`${scheme}://${target}/push`, {
+    const res = await fetch(`${scheme}://${target}${path}`, {
       method: "POST",
       headers: { "authorization": `Bearer ${token.trim()}`, "content-type": "application/json" },
       body: JSON.stringify({ title: "✅ qqbot-push 测试成功", body: "Webhook 转发服务工作正常。" }),
@@ -1031,15 +1071,17 @@ const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
       signal: AbortSignal.timeout(Math.max(5_000, sendTimeout + 2_000)),
     });
     const text = await res.text();
+    const reqId = res.headers.get("x-request-id") || "";
+    const tag = reqId ? ` (req_id=${reqId})` : "";
     if (res.ok) {
-      console.log(`\x1b[32m[完成]\x1b[0m HTTP ${res.status}: ${text}`);
+      console.log(`\x1b[32m[完成]\x1b[0m HTTP ${res.status}${tag}: ${text}`);
       process.exit(0);
     }
-    console.error(`\x1b[31m[错误]\x1b[0m HTTP ${res.status}: ${text}`);
+    console.error(`\x1b[31m[错误]\x1b[0m HTTP ${res.status}${tag}: ${text}`);
     process.exit(1);
   } catch (e) {
     const code = e?.cause?.code || e?.code || "";
-    console.error(`\x1b[31m[错误]\x1b[0m 无法连接 ${scheme}://${target}/push: ${e.message}`);
+    console.error(`\x1b[31m[错误]\x1b[0m 无法连接 ${scheme}://${target}${path}: ${e.message}`);
     if (scheme === "https" && /CERT|TLS|SELF_SIGNED|ALTNAME/i.test(code + " " + (e?.cause?.message || ""))) {
       console.error("\x1b[33m[注意]\x1b[0m 证书与本机地址不匹配，请改用证书对应的域名测试，或用 curl -k 验证。");
     }
@@ -1047,6 +1089,95 @@ const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
   }
 })();
 NODE
+}
+
+do_doctor() {
+  local fails=0
+  printf '\033[1;36m=== qqbot-push 环境自检 ===\033[0m\n'
+  if is_installed && check_node_version; then
+    ok "程序与运行时: $INSTALL_DIR (Node $(node -v))"
+  else
+    err "程序或 Node.js (>= 20.3) 未就绪"
+    fails=$((fails + 1))
+  fi
+
+  if config_is_ready; then
+    ok "配置文件有效: $CONFIG_DIR/server.json"
+  else
+    err "配置校验失败: ${LAST_CONFIG_ERR}"
+    fails=$((fails + 1))
+  fi
+
+  local state_lbl managed_svc=0 svc_running=0
+  state_lbl="$(service_state_label)"
+  printf '  服务状态: %b\n' "$state_lbl"
+  if [[ "$NO_SERVICE" -eq 0 && (-f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push) ]]; then
+    managed_svc=1
+    if [[ "$(detect_init)" == "systemd" ]] && systemctl is-active --quiet qqbot-push 2>/dev/null; then
+      svc_running=1
+    elif [[ "$(detect_init)" == "openrc" ]] && rc-service qqbot-push status >/dev/null 2>&1; then
+      svc_running=1
+    fi
+    if [[ "$svc_running" -ne 1 ]]; then
+      err "后台服务未运行，请执行 qqbot-push restart 或 qqbot-push log 排查。"
+      fails=$((fails + 1))
+    fi
+  fi
+
+  local scheme listen tls_cert
+  scheme="$(effective_scheme)"
+  listen="$(effective_listen)"
+  tls_cert="$(read_cfg_tls_cert)"
+  if [[ "$scheme" == "https" ]]; then
+    if [[ -n "$tls_cert" && -r "$tls_cert" ]]; then
+      if command -v openssl >/dev/null 2>&1; then
+        local end_date
+        end_date="$(openssl x509 -enddate -noout -in "$tls_cert" 2>/dev/null | cut -d= -f2- || true)"
+        if ! openssl x509 -checkend 0 -noout -in "$tls_cert" >/dev/null 2>&1; then
+          err "TLS 证书已过期: $tls_cert (${end_date:-unknown})"
+          fails=$((fails + 1))
+        elif ! openssl x509 -checkend 1209600 -noout -in "$tls_cert" >/dev/null 2>&1; then
+          warn "TLS 证书将在 14 天内过期: ${end_date:-unknown}"
+        else
+          ok "TLS 证书有效（到期: ${end_date:-unknown}）"
+        fi
+      else
+        info "已开启 HTTPS ($tls_cert)（未安装 openssl，跳过有效期检查）"
+      fi
+    else
+      err "TLS 证书不可读: ${tls_cert:-<未配置>}"
+      fails=$((fails + 1))
+    fi
+  else
+    info "协议与监听: http://${listen}"
+  fi
+
+  local -a extra_env=()
+  [[ "$scheme" == "https" && -n "$tls_cert" && -r "$tls_cert" ]] && extra_env=(NODE_EXTRA_CA_CERTS="$tls_cert")
+  if env "${extra_env[@]}" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" node -e '
+    const scheme = process.env.QQBOT_SCHEME === "https" ? "https" : "http";
+    let target = String(process.env.QQBOT_LISTEN || "127.0.0.1:7319").trim();
+    if (target.startsWith("0.0.0.0:")) target = "127.0.0.1:" + target.slice("0.0.0.0:".length);
+    else if (target.startsWith("[::]:")) target = "[::1]:" + target.slice("[::]:".length);
+    else if (target.startsWith("*:")) target = "127.0.0.1:" + target.slice(2);
+    fetch(`${scheme}://${target}/health`, { redirect: "error", signal: AbortSignal.timeout(3000) })
+      .then((r) => process.exit(r.ok ? 0 : 1))
+      .catch(() => process.exit(1));
+  ' 2>/dev/null; then
+    ok "健康接口正常: ${scheme}://${listen}/health"
+  elif [[ "$managed_svc" -eq 1 ]]; then
+    err "健康接口未响应: ${scheme}://${listen}/health"
+    fails=$((fails + 1))
+  else
+    warn "健康接口未响应: ${scheme}://${listen}/health（非托管服务模式，若未手动启动属正常）"
+  fi
+
+  if [[ "$fails" -eq 0 ]]; then
+    ok "自检通过（不会发送测试消息；验证投递请运行 qqbot-push test）"
+    return 0
+  fi
+  err "自检发现 ${fails} 项问题，请按上方提示修复。"
+  return 1
 }
 
 update_cfg_tls() {
@@ -1526,9 +1657,31 @@ do_install_or_update() {
 
   install_files "$src_dir" || return 1
   if [[ "$action" == "install" ]]; then
-    init_config || return 1
+    if ! init_config; then
+      [[ -n "$STAGED_NODE_OLD" ]] && rm -rf "$STAGED_NODE_OLD"
+      STAGED_NODE_OLD=""
+      return 1
+    fi
   fi
-  install_service || return 1
+  if ! install_service "$action"; then
+    if [[ -n "$STAGED_NODE_OLD" && -d "$STAGED_NODE_OLD" ]]; then
+      err "新版服务启动失败，正在回滚至旧版程序…"
+      local failed_new="$INSTALL_DIR/.node.failed.$$"
+      rm -rf "$failed_new"
+      if mv "$INSTALL_DIR/node" "$failed_new" && mv "$STAGED_NODE_OLD" "$INSTALL_DIR/node"; then
+        rm -rf "$failed_new"
+        STAGED_NODE_OLD=""
+        do_restart >/dev/null 2>&1 || warn "旧版程序已恢复，但服务未能自动重启，请运行 qqbot-push log 排查。"
+      else
+        err "回滚旧版程序失败，旧版保留在 $STAGED_NODE_OLD"
+      fi
+    fi
+    return 1
+  fi
+  if [[ -n "$STAGED_NODE_OLD" ]]; then
+    rm -rf "$STAGED_NODE_OLD"
+    STAGED_NODE_OLD=""
+  fi
 
   local listen_now
   listen_now="$(effective_listen)"
@@ -1545,10 +1698,14 @@ do_install_or_update() {
   fi
   printf '\n'
   if ! config_is_ready; then
-    printf '  下一步:\n'
-    printf '    1. qqbot-push bind   绑定 QQ 机器人\n'
-    printf '    2. 去 q.qq.com 添加本机公网 IP 到白名单\n'
-    printf '    3. qqbot-push test   发送测试推送\n'
+    if [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
+      printf '  下一步:\n'
+      printf '    1. qqbot-push bind   绑定 QQ 机器人\n'
+      printf '    2. 去 q.qq.com 添加本机公网 IP 到白名单\n'
+      printf '    3. qqbot-push test   发送测试推送\n'
+    else
+      warn "配置待修正: ${LAST_CONFIG_ERR}"
+    fi
   else
     printf '  运行 qqbot-push test 测试推送，或 qqbot-push 打开菜单。\n'
   fi
@@ -1569,10 +1726,11 @@ do_menu() {
     printf '  \033[32m6.\033[0m 查看日志\n'
     printf '  \033[32m7.\033[0m 测试推送\n'
     printf '  \033[32m8.\033[0m 查看密钥\n'
-    printf '  \033[32m9.\033[0m HTTPS 设置\n\n'
+    printf '  \033[32m9.\033[0m HTTPS 设置\n'
+    printf '  \033[32md.\033[0m 环境自检\n\n'
     printf '  \033[90mu. 卸载\033[0m\n'
     printf '  \033[90m0. 退出\033[0m\n\n'
-    read -r -p "选择 [0-9/u]: " choice || break
+    read -r -p "选择 [0-9/d/u]: " choice || break
     printf '\n'
     case "$choice" in
       1)
@@ -1590,6 +1748,7 @@ do_menu() {
       7) do_test || true ;;
       8) do_token || true ;;
       9) do_tls || true ;;
+      d|D) do_doctor || true ;;
       u|U) do_uninstall && exit 0 || true ;;
       0) exit 0 ;;
       *) warn "无效选项: $choice" ;;
@@ -1616,8 +1775,9 @@ main() {
     restart) do_restart ;;
     stop) do_stop ;;
     status) do_status ;;
+    doctor) do_doctor ;;
     log) do_log ;;
-    test) do_test ;;
+    test) do_test "$TARGET_CHANNEL" ;;
     token) do_token ;;
     tls) do_tls ;;
     menu) do_menu ;;

@@ -1,91 +1,112 @@
 # qqbot-push
 
-独立、可移植的 **QQ 官方机器人（QQ 开放平台 / q.qq.com）推送 + 一键扫码绑定** 工具包，从两个项目中抽取整理而来：
+零依赖、开箱即用的 **QQ 官方机器人推送工具与常驻 Webhook → QQ 转发服务**。提供行为一致的 **Node.js**（>= 20.3）与 **Python**（单文件标准库）两套实现，共享同一份 JSON 配置。
 
-- [x1BF52/tgq](https://github.com/x1BF52/tgq)（Python 实现）
-- [x1BF52/magpie-notify-qqbot](https://github.com/x1BF52/magpie-notify-qqbot)（Node.js 实现）
+## 1 分钟上手
 
-提供 **Python** 与 **Node.js** 两套行为一致的实现，均**零必选依赖**（Python 仅用标准库，`cryptography` 为可选、只在扫码绑定时需要；Node.js 仅用内置 `fetch` + `node:crypto`，要求 Node >= 20.3），并共享同一份 JSON 配置格式，方便直接抠进任何需要 QQ 推送的项目。
+### 入口 A：搭建常驻 Webhook → QQ 转发服务（推荐）
+
+适合有固定公网 IP 的 VPS：集中管理凭据与 IP 白名单，其他脚本、监控或 `tgq` 只需发一条 HTTP POST。支持 Debian/Ubuntu（systemd）与 Alpine（OpenRC）：
+
+```bash
+# 一键安装（curl）
+bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh)
+
+# 一键安装（wget）
+bash <(wget -qO- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
+
+# 生产环境可锁定版本标签安装（例如 v0.4.0）
+bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/v0.4.0/install.sh) --branch v0.4.0
+
+# 极简 Alpine（默认 ash 不支持 <()）
+apk add --no-cache bash curl
+f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh -o "$f" && bash "$f"; rm -f "$f"
+```
+
+安装完成后运行 `qqbot-push` 打开交互菜单，或直接执行：
+
+```bash
+qqbot-push bind            # 扫码绑定 QQ 官方机器人（加通道名如 bind ops 可绑定指定通道）
+qqbot-push test            # 发送测试推送（加通道名如 test ops 可测试指定通道）
+qqbot-push doctor          # 全面自检（配置 / 服务 / 证书 / /health，不发真实消息）
+qqbot-push token           # 查看通道 push_token
+qqbot-push tls             # 配置或关闭 HTTPS（外置证书 / 一键自签证书）
+qqbot-push status          # 查看服务状态与监听地址
+qqbot-push log             # 查看最近 30 条日志（含 req_id 与 qq_code 便于排查 502）
+qqbot-push restart         # 启动 / 重启服务
+qqbot-push update          # 更新程序代码（保留配置，启动失败自动回滚）
+qqbot-push uninstall       # 卸载（非交互需加 -y；加 --purge 清理托管配置文件）
+```
+
+调用示例：
+
+```sh
+curl -X POST http://127.0.0.1:7319/push \
+  -H "Authorization: Bearer <push_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"title": "构建完成", "body": "全部测试通过"}'
+```
+
+> 如需 GitHub 加速前缀，可传 `QQBOT_GH_PROXY="https://your-proxy/gh"`（仅允许 HTTPS）。
+
+---
+
+### 入口 B：直接发一条 QQ 消息（无需常驻服务）
+
+在仓库根目录执行：
+
+```sh
+# 1. 扫码绑定（终端打印链接，加 --qr 可同时显示二维码；写入 0600 权限 qqbot.json）
+node node/qqbot-login.mjs --out qqbot.json
+
+# 2. 发送消息
+node node/qqbot-send.mjs --config qqbot.json --title "构建完成" --body "全部测试通过"
+node node/qqbot-send.mjs --config qqbot.json --test --json
+```
+
+Python 单文件 CLI（扫码绑定需可选依赖 `pip install cryptography`，纯发送零依赖）：
+
+```sh
+python3 python/qqbot_push.py login --out qqbot.json
+python3 python/qqbot_push.py send --config qqbot.json --title "构建完成" --body "全部测试通过"
+python3 python/qqbot_push.py test --config qqbot.json
+```
+
+---
+
+### 入口 C：直接集成进自己的程序
+
+单个文件即可拷入现有项目，详见文末 [作为库嵌入](#作为库嵌入)：
+- Node.js：拷贝 `node/qqbot.mjs`，调用 `sendQqBot(cfg, { title, body })`
+- Python：拷贝 `python/qqbot_push.py`，调用 `send_qq_bot(cfg, "标题", "正文")`
+
+---
 
 ## 核心特性
 
 - **四种场景**：单聊 `c2c` / 群聊 `group` / 频道子频道 `channel` / 频道私信 `dms`
-- **原生 Markdown + 自动降级**：C2C / 群聊默认 `msg_type: 2`（原生 Markdown），无权限或被拒（`40054008`）时自动降级为纯文本 `msg_type: 0`
-- **URL 过滤规避**：纯文本发送时自动在 URL 中插入零宽空格，绕过 QQ 的 `40054005` 未白名单 URL 拦截
-- **Token 缓存与并发安全**：按 `tokenUrl + appId + secretHash` 缓存 `access_token`，提前刷新；401 或业务码 `11244 / 11281 / 11282` 自动刷新并重试一次；并发 401 只刷新一次（single-flight）
-- **一键扫码绑定**：复刻 QQ 官方扫码绑定协议（`create_bind_task` / `poll_bind_result` + AES-256-GCM 解密 `AppSecret`），无需手动复制凭据
-- **安全默认值**：全链路禁用重定向、强制 HTTPS、`token_url` / `server` / 扫码绑定域名默认仅允许官方域名（`api.bot.qq.com` / `bots.qq.com` / `sandbox.api.sgroup.qq.com` / `q.qq.com`）、配置通过同目录随机排他临时文件以 `0600` 权限原子写入、默认脱敏输出 `AppSecret`
-- **错误提示**：对 IP 白名单、`target` 与 `app_id` 不匹配（`11255`）、URL 过滤、Markdown 无权限等常见错误给出中文排查建议
+- **原生 Markdown + 自动降级**：C2C / 群聊默认 `msg_type: 2`（原生 Markdown），无权限或被拒（`40054008`）时自动降级纯文本 `msg_type: 0`
+- **URL 过滤规避**：纯文本发送时自动在 URL 中插入零宽空格，绕过 QQ `40054005` 拦截
+- **Token 缓存与并发安全**：单飞刷新（single-flight），提前续期，401 / `11244` / `11281` / `11282` 自动刷新并重试一次
+- **安全默认值**：全链路禁用重定向、强制 HTTPS、官方域名白名单、`0600` 原子写入、日志脱敏（仅记状态码、`req_id` 与纯数字 `qq_code`）、支持可选内建 TLS 1.2+
 
-## 目录结构
+## 扫码绑定与手动配置详情
 
-```text
-qqbot-push/
-├── python/
-│   ├── qqbot_push.py        # 单文件 Python 实现（推送 + 扫码绑定 + CLI）
-│   └── test_qqbot_push.py   # unittest 测试
-├── node/
-│   ├── qqbot.mjs            # 推送 + token 缓存（零依赖）
-│   ├── qqbot-qr.mjs         # 扫码绑定协议（AES-256-GCM）
-│   ├── qqbot-login.mjs      # CLI：扫码绑定并写入配置（终端二维码）
-│   ├── qqbot-send.mjs       # CLI：按配置发送消息 / 测试推送
-│   ├── qqbot-server.mjs     # 常驻 Webhook → QQ 转发服务（零依赖 node:http）
-│   ├── qr-matrix.mjs        # 零依赖二维码矩阵编码器（终端半块字符渲染）
-│   ├── qqbot.test.mjs       # 核心与扫码测试
-│   ├── qqbot-server.test.mjs # Webhook 转发服务测试
-│   └── package.json
-├── deploy/
-│   ├── qqbot-push.service   # Debian / systemd 常驻服务示例
-│   └── qqbot-push.openrc    # Alpine / OpenRC 常驻服务示例
-├── examples/
-│   ├── qqbot.json.example   # 单通道配置示例
-│   ├── server.json.example  # 多通道 Webhook 服务配置示例
-│   ├── python_send.py
-│   └── node_send.mjs
-├── install.sh               # 一键安装 / 更新 / 卸载脚本（systemd & OpenRC）
-├── LICENSE
-└── README.md
-```
-
-## 快速开始
-
-### 1. 扫码绑定（Node.js，推荐）
-
-```sh
-cd node
-node qqbot-login.mjs --out qqbot.json
-```
-
-终端会打印绑定链接（加 `--qr` 可同时打印终端二维码），用**手机 QQ** 打开链接确认即可。绑定成功后会自动发送一条测试消息，并把配置写入 `qqbot.json`（权限 `0600`）。
-
-常用参数：
+`node/qqbot-login.mjs` 与 `python/qqbot_push.py login` 常用参数：
 
 | 参数 | 说明 |
 | --- | --- |
-| `--out <file>` | 配置输出路径（默认 `qqbot.json`，自动创建父目录，已存在时合并字段） |
+| `--out <file>` | 配置输出路径（默认 `qqbot.json`，已存在合法 JSON 时合并字段，损坏时拒绝覆盖） |
 | `--host <host>` | 绑定接口域名（默认 `q.qq.com`，仅允许官方域名） |
 | `--timeout <seconds>` | 最长等待秒数，`0` 表示不限制（默认 `300`） |
-| `--qr` | 在终端打印二维码（默认仅打印绑定链接） |
+| `--qr` | （Node.js）在终端打印二维码（默认仅打印绑定链接） |
 | `--no-test` | 绑定后不发送测试消息 |
 | `--no-save` | 只打印配置 JSON，不写文件 |
 | `--show-secret` | 打印完整 `AppSecret`（默认脱敏） |
 
-### 2. 扫码绑定（Python）
+> 扫码绑定固定生成 `c2c`（单聊）配置。如需推送到群聊 / 频道，请在配置中修改 `scene` 与 `target`（对应的 `group_openid` / `channel_id` / `guild_id`）。
 
-Python 版需要可选依赖 `cryptography`（用于解密绑定返回的 `AppSecret`）：
-
-```sh
-pip install cryptography
-python3 python/qqbot_push.py login --out qqbot.json
-```
-
-参数与 Node 版一致（`--out` / `--host` / `--timeout` / `--no-test` / `--no-save` / `--show-secret`）。Python 版只打印绑定链接，不渲染终端二维码。
-
-> 扫码绑定固定生成 `c2c`（单聊）配置，返回的是该用户的 `user_openid`。如需推送到群聊 / 频道，请在生成的 `qqbot.json` 中手动修改 `scene` 和 `target`（对应的 `group_openid` / `channel_id` / `guild_id`）。
-
-### 3. 手动配置（已有 AppID / AppSecret）
-
-复制 `examples/qqbot.json.example` 为 `qqbot.json` 并填写：
+手动配置可复制 `examples/qqbot.json.example` 为 `qqbot.json`：
 
 ```json
 {
@@ -99,59 +120,7 @@ python3 python/qqbot_push.py login --out qqbot.json
 }
 ```
 
-`app_id` / `app_secret` 可在 [q.qq.com](https://q.qq.com) 机器人后台获取；`target` 为接收者的 `user_openid`（单聊）、`group_openid`（群聊）、`channel_id`（频道子频道）或 `guild_id`（频道私信）。
-
-### 4. 发送消息
-
-Node.js CLI：
-
-```sh
-node node/qqbot-send.mjs --config qqbot.json --title "构建完成" --body "全部测试通过"
-node node/qqbot-send.mjs --config qqbot.json --test --json
-```
-
-Python CLI：
-
-```sh
-python3 python/qqbot_push.py send --config qqbot.json --title "构建完成" --body "全部测试通过"
-python3 python/qqbot_push.py test --config qqbot.json
-```
-
-## Webhook 转发服务（Node.js）
-
-如果你有固定公网 IP 的 VPS，可以把 `qqbot-server.mjs` 跑成常驻转发器：所有脚本、监控或 `tgq` 只需发 HTTP POST，统一从这一台机器推到 QQ（解决 QQ IP 白名单、集中管理凭据、复用 2 小时 `access_token`）。
-
-### 一键安装（推荐，支持 Debian/Ubuntu systemd 与 Alpine OpenRC）
-
-```bash
-# curl
-bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh)
-
-# wget
-bash <(wget -qO- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
-
-# 极简 Alpine（默认 ash 不支持进程替换 <()，可先安装 bash 后通过 mktemp 临时文件执行）
-apk add --no-cache bash curl
-f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh -o "$f" && bash "$f"; rm -f "$f"
-```
-
-脚本会自动检查/安装依赖（需 Node.js >= 20.3）、安装 `qqbot-push`（管理菜单）及 `qqbot-server` / `qqbot-login` / `qqbot-send` 命令、以安全权限生成带 64 位随机 `push_token` 的初始 `server.json`，并可选立即扫码绑定、自动注册 systemd 或 OpenRC 服务。
-
-安装完成后，随时运行 **`qqbot-push`** 即可打开彩色交互管理菜单（更新、扫码重绑、启停、看日志、发测试推送、查看 `push_token`、卸载），也支持直接传子命令：
-
-```bash
-qqbot-push bind       # 扫码绑定 / 重新绑定 QQ 官方机器人（自动启用自启并重启）
-qqbot-push test       # 发送一条测试推送到 default 通道
-qqbot-push status     # 查看服务状态与监听地址
-qqbot-push log        # 查看最近 30 条日志
-qqbot-push restart    # 启动 / 重启服务
-qqbot-push token      # 查看已配置通道的 push_token（默认确认后显示）
-qqbot-push tls        # 配置或关闭 HTTPS（外置证书 / 一键自签证书）
-qqbot-push update     # 更新程序代码（保留配置）
-qqbot-push uninstall  # 卸载（非交互需加 -y；加 --purge 一并删除已知配置文件）
-```
-
-> 如需 GitHub 加速前缀，可传 `QQBOT_GH_PROXY="https://your-proxy/gh"`（仅允许 HTTPS；注意第三方代理具备等同源码供应方的信任权限）。
+## Webhook 转发服务详情
 
 ### 手动启动方式
 

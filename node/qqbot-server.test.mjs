@@ -530,3 +530,58 @@ test("HTTPS server serves /health and /push when tls cert/key provided", async (
   assert.equal(pushRes.status, 200)
   assert.equal(pushRes.body, '{"ok":true}')
 })
+
+test("502 logs qq_code and response carries x-request-id", async () => {
+  const logs = []
+  const cfg = loadServerConfig(makeTempConfig({ channels: { default: { ...validQq, push_token: tokDefault } } }))
+  const { port } = await startServer(cfg, {
+    sendFn: async () => ({ ok: false, status: 200, code: 11255, error: "invalid openid" }),
+    logFn: (line) => logs.push(JSON.parse(line)),
+  })
+  const res = await fetch(`http://127.0.0.1:${port}/push`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${tokDefault}`, "content-type": "application/json" },
+    body: JSON.stringify({ body: "hi" }),
+  })
+  assert.equal(res.status, 502)
+  const reqId = res.headers.get("x-request-id")
+  assert.ok(reqId && reqId.length >= 8)
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].req_id, reqId)
+  assert.equal(logs[0].upstream_status, 200)
+  assert.equal(logs[0].qq_code, 11255)
+  assert.equal(logs[0].error, "upstream_failed")
+})
+
+test("CLI --check validates config and rejects invalid TLS PEM", () => {
+  const okCfg = makeTempConfig({ channels: { default: { ...validQq, push_token: tokDefault } } })
+  const out = execFileSync(process.execPath, ["./qqbot-server.mjs", "--check", "--config", okCfg], {
+    encoding: "utf8",
+    cwd: testDir,
+  })
+  assert.match(out, /config ok:/)
+
+  const dir = mkdtempSync(join(tmpdir(), "qqbot-badpem-"))
+  tempDirs.push(dir)
+  const badCert = join(dir, "bad.crt")
+  const badKey = join(dir, "bad.key")
+  writeFileSync(badCert, "not a pem")
+  writeFileSync(badKey, "not a key")
+  const badCfg = makeTempConfig({
+    tls: { cert: badCert, key: badKey },
+    channels: { default: { ...validQq, push_token: tokDefault } },
+  })
+  let errOut = ""
+  let status = 0
+  try {
+    execFileSync(process.execPath, ["./qqbot-server.mjs", "--check", "--config", badCfg], {
+      stdio: "pipe",
+      cwd: testDir,
+    })
+  } catch (e) {
+    status = e.status
+    errOut = String(e.stderr || "")
+  }
+  assert.equal(status, 1)
+  assert.match(errOut, /invalid tls cert or key/)
+})

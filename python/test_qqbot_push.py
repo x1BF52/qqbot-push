@@ -384,6 +384,16 @@ class QQPushTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertIn("response read failed", res["error"])
 
+    def test_error_result_preserves_numeric_code(self):
+        opener = FakeOpener([
+            token_response("tok"),
+            FakeResponse(json.dumps({"code": 11255, "message": "invalid openid"}), status=200),
+        ])
+        res = qqbot_push.send_qq_bot(self.qq_cfg(markdown=False), "T", "B", opener=opener)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["status"], 200)
+        self.assertEqual(res["code"], 11255)
+
     def test_qq_bot_message_dict_camelcase_and_wakeup(self):
         opener = FakeOpener([token_response("tok"), FakeResponse('{"code": 0}', status=200)])
         cfg = {"appId": "app1", "appSecret": "secret1", "openid": "u1", "markdown": False, "isWakeup": True}

@@ -353,6 +353,7 @@ function canFallbackFromMarkdown(res) {
 function cleanResult(res) {
   const out = { ok: !!res.ok }
   if (res.status != null) out.status = res.status
+  if (Number.isInteger(res.code)) out.code = res.code
   if (res.timedOut) out.timedOut = true
   if (res.error) out.error = String(res.error).slice(0, 200)
   return out
@@ -457,6 +458,8 @@ async function _sendQqBot(c, message = {}, opts = {}) {
         status: plainRes.status,
         error: `markdown: ${mdRes.error || mdRes.status}; plain: ${plainRes.error || plainRes.status}`.slice(0, 200),
       }
+      if (Number.isInteger(plainRes.code)) out.code = plainRes.code
+      else if (Number.isInteger(mdRes.code)) out.code = mdRes.code
       if (plainRes.timedOut) out.timedOut = true
       return out
     }
