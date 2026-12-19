@@ -6,7 +6,7 @@
 ![Node.js >= 20.3](https://img.shields.io/badge/Node.js-%3E%3D20.3-339933?logo=nodedotjs&logoColor=white)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
-![Version v0.4.0](https://img.shields.io/badge/version-v0.4.0-orange)
+![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-orange)
 ![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 ## 🚀 一键安装
@@ -18,8 +18,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/insta
 # wget 一键安装
 bash <(wget -qO- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
 
-# 锁定版本标签安装（当前 v0.4.0）
-bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/v0.4.0/install.sh) --branch v0.4.0
+# 锁定版本标签安装（当前 v0.5.0）
+bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/v0.5.0/install.sh) --branch v0.5.0
 
 # Alpine（默认 ash 不支持 <()）
 apk add --no-cache bash curl
@@ -42,6 +42,8 @@ qp test
 ```
 
 **`qp` 与 `qqbot-push` 完全等价**：已安装时直接运行 `qp` 打开交互菜单，未安装时运行即安装。遇到问题先跑 `qp doctor` 做全面自检（不发真实消息）。
+
+只支持填写 URL、不能设置 Header 的客户端可以使用 URL-only 密钥：`qp url-token` 会生成专用 `/hook/<随机密钥>` 地址。真正无密钥的匿名推送默认关闭，需手动配置并接受其滥用风险。
 
 ## 🧭 工作流程
 
@@ -67,7 +69,7 @@ qp test
 | **原生 Markdown + 自动降级** | C2C / 群聊默认 `msg_type: 2`（原生 Markdown），无权限或被拒（`40054008`）时自动降级纯文本 `msg_type: 0` |
 | **URL 过滤规避** | 纯文本发送时自动在 URL 中插入零宽空格，绕过 QQ `40054005` 拦截 |
 | **Token 缓存与并发安全** | 单飞刷新（single-flight），提前续期，401 / `11244` / `11281` / `11282` 自动刷新并重试一次 |
-| **多通道隔离** | 每个通道独立 `push_token`、QQ 凭据与可选限流配置，`/push/:channel` 精确路由 |
+| **多通道隔离** | 每个通道独立 `push_token`、QQ 凭据与 URL-only 限流配置，`/push/:channel` 精确路由 |
 | **安全默认值** | 默认仅监听 `127.0.0.1:7319`；全链路禁用重定向、强制 HTTPS、官方域名白名单、`0600` 原子写入、日志脱敏 |
 | **内建 TLS 1.2+** | `server.json` 支持 `"tls": { "cert", "key" }`；`qp tls` 支持已有证书或一键自签证书 |
 | **一键运维** | 交互菜单 + `qp` 子命令：绑定、测试、自检、日志、重启、更新（失败自动回滚）、卸载 |
@@ -89,6 +91,7 @@ qqbot-push / qp 交互菜单
   1. 更新程序      2. 绑定 QQ       3. 重启服务
   4. 停止服务      5. 服务状态      6. 查看日志
   7. 测试推送      8. 查看密钥      9. HTTPS 设置
+  a. URL-only 密钥
   d. 环境自检      u. 卸载          0. 退出
 ```
 
@@ -99,6 +102,9 @@ qqbot-push / qp 交互菜单
 | `qp test [通道]` | 向本机服务发送一条测试推送（默认 `default` 通道） |
 | `qp doctor` | 全面自检：程序 / Node、配置、服务、证书、`/health`；不发真实消息 |
 | `qp token` | 查看已配置通道的 `push_token`（交互确认后显示） |
+| `qp url-token [通道]` | 生成或查看 URL-only 密钥；输出可直接粘贴到只支持 URL 的客户端 |
+| `qp url-token rotate [通道]` | 轮换 URL-only 密钥，旧链接立即失效 |
+| `qp url-token revoke [通道]` | 撤销 URL-only 密钥 |
 | `qp tls` | 交互式配置 HTTPS：已有证书 / 一键生成自签证书 / 关闭 HTTPS（菜单 `9`） |
 | `qp status` | 查看安装目录、配置文件、监听地址与服务状态 |
 | `qp log` | 查看最近 30 条日志（含 `req_id` 与 `qq_code`，便于排查 `502`） |
@@ -115,9 +121,12 @@ qqbot-push / qp 交互菜单
 | --- | --- | --- |
 | `/health` | `GET` | 存活检查，仅返回 `{"ok":true}`（不暴露通道列表） |
 | `/push` | `POST` | 推送到 `default_channel`（默认 `default`） |
-| `/push/:channel` | `POST` | 推送到指定通道（未知通道与错误 token 统一返回 `401`） |
+| `/push/:channel` | `POST` | 推送到指定通道，需 Header Token；匿名模式不支持指定通道 |
+| `/hook/:url_token` | `POST` | URL-only 能力凭据，需配置通道的 `url_token`，受专属限流保护 |
 
-- **鉴权 Header**：`Authorization: Bearer <token>` 或 `X-Push-Token: <token>`（两者不可同时出现）；不支持 URL query 传 token。
+- **Header Token**：`Authorization: Bearer <token>` 或 `X-Push-Token: <token>`（两者不可同时出现）。有效 Header Token 不受服务端应用层每通道限流约束；仍受全局并发、请求体/消息大小限制与 QQ 平台限制。
+- **URL-only 密钥**：`qp url-token [通道]` 生成 `/hook/<随机密钥>`；该完整 URL 本身就是 Bearer 凭据，默认每通道 `10/minute`、burst `3`。支持 `rotate` / `revoke`。密钥在路径中可能进入反向代理/CDN访问日志，只通过 HTTPS 分享，不要贴到公开 issue、截图或代码仓库。不接受 query token。
+- **匿名推送（默认关闭）**：配置 `anonymous_push.enabled: true` 后，只允许无认证头的 `POST /push`，固定转发到配置中的单一 `channel`，默认 `3/minute`、burst `1`（上限 `10/minute`、burst `3`）。错误或空的认证 Header 不会降级为匿名；`/push/:channel` 不支持匿名。经 Cloudflare/反向代理时限流是全局桶，不依赖客户端 IP。
 - **Content-Type**：`application/json` 或 `text/plain`；请求体最大 64 KiB（按实际字节累计），`title + body` 合计上限 4000 字符。
 - **JSON 字段提取**：仅提取 `title`（`subject` / `head`）与 `body`（`text` / `message` / `content` / `desp` / `msg`），绝不与通道配置合并；未知结构返回 `400`。`text/plain` 整个请求体作为 `body`。
 - **追踪与日志**：响应头包含 `X-Request-Id`；日志为 JSON 行，含 `req_id`、`channel`、`status`、`ms`、`error`、`upstream_status`（如有）与纯数字 `qq_code`（如有），可通过 `qp log` 排查上游 `502` / `504`。
@@ -130,14 +139,47 @@ qqbot-push / qp 交互菜单
 | `405` | 方法不支持（`/health` 仅 `GET`，`/push*` 仅 `POST`） |
 | `413` | 请求体超过 64 KiB |
 | `415` | Content-Type 不支持 |
-| `429` | 触发限流（响应含 `Retry-After`） |
+| `429` | URL-only / 匿名模式触发限流（响应含 `Retry-After`；Header Token 不走该限流桶） |
 | `502` | QQ 上游投递失败（日志含 `upstream_status` 与 `qq_code`） |
 | `503` | 并发已满或服务正在退出 |
 | `504` | QQ 上游超时 |
 
 ## 🧩 常见对接示例
 
-### curl：JSON 推送
+### 只支持 URL 的客户端
+
+先为目标通道创建独立 URL 密钥：
+
+```sh
+qp url-token                 # default 通道
+qp url-token ops             # ops 通道
+qp url-token rotate ops      # 轮换；旧 URL 立刻失效
+qp url-token revoke ops      # 撤销
+```
+
+把输出的完整 `https://.../hook/<secret>` 填入客户端 URL，无需 Header。完整 URL 等同密码；服务日志不会记录路径，但 CDN / 反代可能记录完整 URL。Cloudflare Origin Rules 等反向代理若对外使用标准 443，可这样指定正确的外部基址：
+
+```sh
+QQBOT_PUBLIC_URL="https://push.example.com" qp url-token
+```
+
+### 可选匿名推送
+
+真正无密钥的入口默认关闭。如果确认接受任何互联网用户都能向一个固定 QQ 目标发送垃圾消息，可以在 `/etc/qqbot-push/server.json` 加：
+
+```json
+{
+  "anonymous_push": {
+    "enabled": true,
+    "channel": "default",
+    "rate_limit": { "per_minute": 3, "burst": 1 }
+  }
+}
+```
+
+然后运行 `qp restart`。匿名请求只能访问 `/push`，请求正文不能选择通道或修改 QQ 凭据。限流为全服务共享桶；较高设置（超过 10/minute 或 burst 3）会被配置校验拒绝。优先使用 URL-only 密钥，匿名模式适合能接受开放推送入口的个人单聊场景，不建议用于群聊。
+
+### JSON 推送示例
 
 ```sh
 curl -fsS -X POST http://127.0.0.1:7319/push \
@@ -228,6 +270,8 @@ PUSH_TOKEN="<push_token>"
 
 ### server.json 多通道配置（推荐）
 
+**升级到 v0.5.0 前**，如果没有名为 `default` 的通道，请显式指定默认通道，例如 `"default_channel": "ops"`。旧版 `rate_limit` 仅对 URL 密钥生效，Header Token 请求不再受此限流。
+
 每个通道配置独立的 `push_token`，避免 `qqbot-login` 合并顶层字段时污染服务配置：
 
 ```sh
@@ -244,7 +288,7 @@ node node/qqbot-server.mjs --config server.json
   "max_message_chars": 4000,
   "max_inflight": 20,
   "send_timeout_ms": 15000,
-  "rate_limit": { "per_minute": 20, "burst": 5 },
+  "url_rate_limit": { "per_minute": 10, "burst": 3 },
   "channels": {
     "default": {
       "push_token": "REPLACE_WITH_RANDOM_HEX",
@@ -263,7 +307,7 @@ node node/qqbot-server.mjs --config server.json
       "target": "GROUP_OPENID",
       "markdown": true,
       "sanitize_urls": true,
-      "rate_limit": { "per_minute": 10, "burst": 3 }
+      "url_rate_limit": { "per_minute": 10, "burst": 3 }
     }
   }
 }
@@ -280,13 +324,15 @@ node node/qqbot-server.mjs --config server.json
 | `max_message_chars` | `4000` | `title + body` 合计最大字符数 |
 | `max_inflight` | `20` | 最大并发上游发送数 |
 | `send_timeout_ms` | `15000` | 单次 QQ 上游发送超时（毫秒） |
-| `rate_limit.per_minute` | `20` | 每通道每分钟补充令牌数（通道内可单独覆盖） |
-| `rate_limit.burst` | `5` | 每通道突发容量（通道内可单独覆盖） |
-| `channels.<name>.push_token` | 必填 | 该通道独立的推送密钥（建议 `openssl rand -hex 32`） |
-| `channels.<name>.rate_limit` | 继承全局 | 可选，覆盖该通道的 `per_minute` / `burst` |
+| `anonymous_push` | 关闭 | 可选匿名模式；启用后只向固定 `channel` 开放 `/push`，默认 `3/minute`、burst `1`，上限 `10/minute` / burst `3` |
+| `url_rate_limit.per_minute` | `10` | URL-only `/hook/:url_token` 每通道补充令牌数；兼容旧配置 `rate_limit` |
+| `url_rate_limit.burst` | `3` | URL-only `/hook/:url_token` 突发容量 |
+| `channels.<name>.url_token` | 未配置 | 可选 URL-only 能力密钥，推荐通过 `qp url-token [通道]` 安全生成 |
+| `channels.<name>.url_rate_limit` | 继承全局 | 可选，覆盖 URL-only `/hook` 的 `per_minute` / `burst` |
+| `channels.<name>.push_token` | 必填 | Header 认证推送密钥（Header 正常请求不受应用层速率桶限流） |
 | `tls.cert` / `tls.key` | 未启用 | 可选，同时配置后启用 HTTPS，最低 TLS 1.2 |
 
-> 服务端配置同时接受 `snake_case` 与 `camelCase` 键名（如 `defaultChannel`、`maxBodyBytes`、`maxInflight`、`sendTimeoutMs`、`rateLimit.perMinute`）；通道名不能包含 `/`。
+> 服务端配置同时接受 `snake_case` 与 `camelCase` 键名（如 `defaultChannel`、`urlRateLimit.perMinute`、`anonymousPush.rateLimit.perMinute`、`maxBodyBytes`、`maxInflight`、`sendTimeoutMs`）；通道名不能包含 `/`。旧 `rate_limit` / `rateLimit` 仍被接受，但只用于 URL-only 入口限流。
 
 ### TLS / HTTPS
 
@@ -621,6 +667,6 @@ cd node && node --test
 
 [MIT License](LICENSE)。代码抽取自 [x1BF52/tgq](https://github.com/x1BF52/tgq) 与 [x1BF52/magpie-notify-qqbot](https://github.com/x1BF52/magpie-notify-qqbot)。
 
-仓库：[https://github.com/x1BF52/qqbot-push](https://github.com/x1BF52/qqbot-push) · 当前版本：`v0.4.0`
+仓库：[https://github.com/x1BF52/qqbot-push](https://github.com/x1BF52/qqbot-push) · 当前版本：`v0.5.0`
 
 </details>

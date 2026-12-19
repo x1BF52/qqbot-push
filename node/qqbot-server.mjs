@@ -17,9 +17,11 @@ export const DEFAULT_MAX_BODY_BYTES = 65_536
 export const DEFAULT_MAX_MESSAGE_CHARS = 4_000
 export const DEFAULT_MAX_INFLIGHT = 20
 export const DEFAULT_SEND_TIMEOUT_MS = 15_000
-export const DEFAULT_RATE_PER_MINUTE = 20
-export const DEFAULT_RATE_BURST = 5
-const SERVER_VERSION = "0.4.0"
+export const DEFAULT_URL_RATE_PER_MINUTE = 10
+export const DEFAULT_URL_RATE_BURST = 3
+export const DEFAULT_ANONYMOUS_RATE_PER_MINUTE = 3
+export const DEFAULT_ANONYMOUS_RATE_BURST = 1
+const SERVER_VERSION = "0.5.0"
 
 function sha256Buf(text) {
   return createHash("sha256").update(String(text), "utf8").digest()
@@ -80,14 +82,23 @@ function normalizeChannel(name, raw, fallbackToken) {
   if (isPlaceholderToken(pushToken)) {
     throw new Error(`channel "${name}" uses a placeholder push_token; replace it with a random secret`)
   }
+  const rawUrlToken = raw.url_token ?? raw.urlToken
+  if (rawUrlToken != null && typeof rawUrlToken !== "string") {
+    throw new Error(`channel "${name}" url_token must be a string`)
+  }
+  const urlToken = typeof rawUrlToken === "string" ? rawUrlToken.trim() : ""
+  if (urlToken && (!/^[A-Za-z0-9_-]{32,128}$/.test(urlToken) || isPlaceholderToken(urlToken))) {
+    throw new Error(`channel "${name}" url_token must be a random URL-safe secret of 32-128 characters`)
+  }
   if (!usable(raw)) {
     throw new Error(`channel "${name}" has invalid QQ Bot configuration`)
   }
-  const { push_token: _pt1, pushToken: _pt2, rate_limit: _rl1, rateLimit: _rl2, ...qqCfg } = raw
-  const rl = raw.rate_limit ?? raw.rateLimit ?? null
+  const { push_token: _pt1, pushToken: _pt2, url_token: _ut1, urlToken: _ut2, rate_limit: _rl1, rateLimit: _rl2, url_rate_limit: _urlRl1, urlRateLimit: _urlRl2, ...qqCfg } = raw
+  const rl = raw.url_rate_limit ?? raw.urlRateLimit ?? raw.rate_limit ?? raw.rateLimit ?? null
   return {
     name,
     tokenDigest: sha256Buf(pushToken),
+    urlTokenDigest: urlToken ? sha256Buf(urlToken) : null,
     weakToken: pushToken.length < 16,
     qqCfg: Object.freeze({ ...qqCfg }),
     rateLimit: rl && typeof rl === "object" ? rl : null,
@@ -110,9 +121,9 @@ export function loadServerConfig(filePath, env = process.env) {
   const channels = new Map()
   const explicitDefault = raw.default_channel ?? raw.defaultChannel
   const defaultChannel = String(explicitDefault ?? "default").trim() || "default"
-  const globalRate = raw.rate_limit ?? raw.rateLimit ?? {}
-  const defaultPerMin = positiveInt(globalRate?.per_minute ?? globalRate?.perMinute, DEFAULT_RATE_PER_MINUTE)
-  const defaultBurst = positiveInt(globalRate?.burst, DEFAULT_RATE_BURST)
+  const globalUrlRate = raw.url_rate_limit ?? raw.urlRateLimit ?? raw.rate_limit ?? raw.rateLimit ?? {}
+  const defaultPerMin = positiveInt(globalUrlRate?.per_minute ?? globalUrlRate?.perMinute, DEFAULT_URL_RATE_PER_MINUTE)
+  const defaultBurst = positiveInt(globalUrlRate?.burst, DEFAULT_URL_RATE_BURST)
 
   if (raw.channels != null) {
     if (typeof raw.channels !== "object" || Array.isArray(raw.channels)) {
@@ -123,11 +134,15 @@ export function loadServerConfig(filePath, env = process.env) {
       if (!cleanName || cleanName.includes("/")) throw new Error(`invalid channel name: "${name}"`)
       if (channels.has(cleanName)) throw new Error(`duplicate channel name: "${cleanName}"`)
       const ch = normalizeChannel(cleanName, entry, "")
-      ch.perMinute = positiveInt(ch.rateLimit?.per_minute ?? ch.rateLimit?.perMinute, defaultPerMin)
+      ch.perMinute = positiveInt(
+        ch.rateLimit?.per_minute ?? ch.rateLimit?.perMinute,
+        defaultPerMin,
+      )
       ch.burst = positiveInt(ch.rateLimit?.burst, defaultBurst)
       channels.set(cleanName, ch)
     }
-    if (explicitDefault != null && !channels.has(defaultChannel)) {
+    if (channels.size === 0) throw new Error("at least one channel must be configured")
+    if (!channels.has(defaultChannel)) {
       throw new Error(`default_channel "${defaultChannel}" is not defined in channels`)
     }
   } else {
@@ -138,7 +153,37 @@ export function loadServerConfig(filePath, env = process.env) {
     channels.set(defaultChannel, ch)
   }
 
-  if (channels.size === 0) throw new Error("at least one channel must be configured")
+  const urlTokenDigests = new Set()
+  const pushTokenDigests = new Set([...channels.values()].map((ch) => ch.tokenDigest.toString("hex")))
+  for (const ch of channels.values()) {
+    if (ch.urlTokenDigest) {
+      const key = ch.urlTokenDigest.toString("hex")
+      if (urlTokenDigests.has(key)) throw new Error("url_token values must be unique across channels")
+      if (pushTokenDigests.has(key)) throw new Error("url_token must not match any push_token")
+      urlTokenDigests.add(key)
+    }
+  }
+
+  let anonymousPush = { enabled: false, channel: defaultChannel, perMinute: DEFAULT_ANONYMOUS_RATE_PER_MINUTE, burst: DEFAULT_ANONYMOUS_RATE_BURST }
+  const anon = raw.anonymous_push ?? raw.anonymousPush
+  if (anon != null) {
+    if (typeof anon !== "object" || Array.isArray(anon)) {
+      throw new Error("config.anonymous_push must be a JSON object")
+    }
+    const enabled = anon.enabled === true
+    const channel = String(anon.channel ?? defaultChannel).trim()
+    if (enabled && !channels.has(channel)) throw new Error(`anonymous_push.channel "${channel}" is not defined`)
+    const rawRate = anon.rate_limit ?? anon.rateLimit ?? {}
+    if (rawRate != null && (typeof rawRate !== "object" || Array.isArray(rawRate))) {
+      throw new Error("anonymous_push.rate_limit must be a JSON object")
+    }
+    const perMinute = positiveInt(rawRate?.per_minute ?? rawRate?.perMinute, DEFAULT_ANONYMOUS_RATE_PER_MINUTE)
+    const burst = positiveInt(rawRate?.burst, DEFAULT_ANONYMOUS_RATE_BURST)
+    if (perMinute > 10 || burst > 3) {
+      throw new Error("anonymous_push rate limit cannot exceed 10 per minute or burst 3")
+    }
+    anonymousPush = { enabled, channel, perMinute, burst }
+  }
 
   let tls = null
   if (raw.tls != null) {
@@ -172,6 +217,7 @@ export function loadServerConfig(filePath, env = process.env) {
     maxMessageChars: positiveInt(raw.max_message_chars ?? raw.maxMessageChars, DEFAULT_MAX_MESSAGE_CHARS),
     maxInflight: positiveInt(raw.max_inflight ?? raw.maxInflight, DEFAULT_MAX_INFLIGHT),
     sendTimeoutMs: positiveInt(raw.send_timeout_ms ?? raw.sendTimeoutMs, DEFAULT_SEND_TIMEOUT_MS),
+    anonymousPush,
     tls,
     channels,
   }
@@ -245,20 +291,32 @@ export function parsePushBody(rawText, contentType, maxMessageChars = DEFAULT_MA
 function extractAuthToken(req) {
   const auth = req.headers.authorization
   const custom = req.headers["x-push-token"]
-  if (auth != null && custom != null) return { ok: false }
+  const present = auth != null || custom != null
+  if (auth != null && custom != null) return { present, ok: false }
   if (auth != null) {
-    if (Array.isArray(auth)) return { ok: false }
+    if (Array.isArray(auth)) return { present, ok: false }
     const m = /^Bearer\s+(.+)$/i.exec(auth.trim())
-    if (!m) return { ok: false }
+    if (!m) return { present, ok: false }
     const tok = m[1].trim()
-    return tok ? { ok: true, token: tok } : { ok: false }
+    return tok ? { present, ok: true, token: tok } : { present, ok: false }
   }
   if (custom != null) {
-    if (Array.isArray(custom)) return { ok: false }
+    if (Array.isArray(custom)) return { present, ok: false }
     const tok = custom.trim()
-    return tok ? { ok: true, token: tok } : { ok: false }
+    return tok ? { present, ok: true, token: tok } : { present, ok: false }
   }
-  return { ok: false }
+  return { present: false, ok: false }
+}
+
+function findUrlTokenChannel(channels, provided) {
+  if (typeof provided !== "string" || !/^[A-Za-z0-9_-]{32,128}$/.test(provided)) return null
+  const digest = sha256Buf(provided)
+  let match = null
+  for (const [name, ch] of channels) {
+    if (!ch.urlTokenDigest) continue
+    if (timingSafeEqual(digest, ch.urlTokenDigest)) match = [name, ch]
+  }
+  return match
 }
 
 function readBodyLimited(req, maxBytes) {
@@ -317,6 +375,11 @@ export function createWebhookServer(config, deps = {}) {
   for (const [name, ch] of config.channels.entries()) {
     buckets.set(name, createTokenBucket(ch.perMinute, ch.burst, nowFn))
   }
+  const anonymousBucket = createTokenBucket(
+    config.anonymousPush?.perMinute ?? DEFAULT_ANONYMOUS_RATE_PER_MINUTE,
+    config.anonymousPush?.burst ?? DEFAULT_ANONYMOUS_RATE_BURST,
+    nowFn,
+  )
 
   let inFlight = 0
   let shuttingDown = false
@@ -364,9 +427,9 @@ export function createWebhookServer(config, deps = {}) {
       return
     }
 
-    let channelName = null
+    let route = null
     if (pathname === "/push") {
-      channelName = config.defaultChannel
+      route = { kind: "push", channelName: config.defaultChannel }
     } else if (pathname.startsWith("/push/")) {
       const rest = pathname.slice("/push/".length)
       if (!rest || rest.includes("/")) {
@@ -374,11 +437,18 @@ export function createWebhookServer(config, deps = {}) {
         return
       }
       try {
-        channelName = decodeURIComponent(rest)
+        route = { kind: "push", channelName: decodeURIComponent(rest) }
       } catch {
         reply(400, { ok: false, error: "invalid channel encoding" })
         return
       }
+    } else if (pathname.startsWith("/hook/")) {
+      const capability = pathname.slice("/hook/".length)
+      if (!capability || capability.includes("/")) {
+        reply(404, { ok: false, error: "not found" })
+        return
+      }
+      route = { kind: "url", capability }
     } else {
       reply(404, { ok: false, error: "not found" })
       return
@@ -389,12 +459,37 @@ export function createWebhookServer(config, deps = {}) {
       return
     }
 
-    // Uniform 401 for missing/conflicting/invalid token OR unknown channel (no enumeration).
     const auth = extractAuthToken(req)
-    const channel = config.channels.get(channelName)
-    if (!auth.ok || !channel || !tokenEquals(auth.token, channel.tokenDigest)) {
+    let channelName = route.channelName || "unknown"
+    let channel = null
+    let authMode = ""
+    if (urlObj.searchParams.has("token") || urlObj.searchParams.has("auth")) {
       reply(401, { ok: false, error: "unauthorized" })
-      logEvent(reqId, channel ? channelName : "unknown", 401, startedAt, "unauthorized")
+      logEvent(reqId, "unknown", 401, startedAt, "unauthorized")
+      return
+    }
+    if (route.kind === "url") {
+      // URL capability is a bearer credential. Keep it out of application logs and only accept it without conflicting header auth.
+      if (!auth.present) {
+        const found = findUrlTokenChannel(config.channels, route.capability)
+        if (found) {
+          ;[channelName, channel] = found
+          authMode = "url"
+        }
+      }
+    } else if (auth.present) {
+      channel = config.channels.get(channelName) ?? null
+      if (auth.ok && channel && tokenEquals(auth.token, channel.tokenDigest)) authMode = "header"
+      else channel = null
+    } else if (route.kind === "push" && pathname === "/push" && config.anonymousPush?.enabled) {
+      channelName = config.anonymousPush.channel
+      channel = config.channels.get(channelName) ?? null
+      if (channel) authMode = "anonymous"
+    }
+
+    if (!channel || !authMode) {
+      reply(401, { ok: false, error: "unauthorized" })
+      logEvent(reqId, "unknown", 401, startedAt, "unauthorized")
       return
     }
 
@@ -413,12 +508,23 @@ export function createWebhookServer(config, deps = {}) {
       return
     }
 
-    // Per-channel token bucket rate limit after auth succeeds.
-    const rl = buckets.get(channelName).take()
-    if (!rl.allowed) {
-      reply(429, { ok: false, error: "rate limit exceeded" }, { "retry-after": String(rl.retryAfterSec) })
-      logEvent(reqId, channelName, 429, startedAt, "rate limited")
-      return
+    // Only URL-capability and anonymous routes are rate limited. A valid configured header token bypasses this app-level quota.
+    let bucket = null
+    let rateLabel = ""
+    if (authMode === "url") {
+      bucket = buckets.get(channelName)
+      rateLabel = "url_token_rate_limited"
+    } else if (authMode === "anonymous") {
+      bucket = anonymousBucket
+      rateLabel = "anonymous_rate_limited"
+    }
+    if (bucket) {
+      const rl = bucket.take()
+      if (!rl.allowed) {
+        reply(429, { ok: false, error: "rate limit exceeded" }, { "retry-after": String(rl.retryAfterSec) })
+        logEvent(reqId, channelName, 429, startedAt, rateLabel)
+        return
+      }
     }
 
     inFlight++
@@ -527,6 +633,11 @@ function parseCliArgs(argv) {
           "  --check               Validate config and exit without starting the server",
           "  -v, --version         Print version",
           "  -h, --help            Show help",
+          "",
+          "Routes:",
+          "  /push requires an auth header unless anonymous_push is explicitly enabled",
+          "  /push/:channel always requires an auth header",
+          "  /hook/:url_token accepts a URL capability token and is rate limited",
           "",
           "Environment:",
           "  QQBOT_WEBHOOK_TOKEN   Fallback push_token when using a single-channel qqbot.json",

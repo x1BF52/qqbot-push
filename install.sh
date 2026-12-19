@@ -77,6 +77,9 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
   qqbot-push log          查看最近 30 条日志
   qqbot-push test [通道]  发送一条测试推送（默认 default 通道）
   qqbot-push token        查看已配置通道的 push_token
+  qqbot-push url-token [通道] 生成或查看只填 URL 的推送密钥
+  qqbot-push url-token rotate [通道] 轮换 URL 密钥
+  qqbot-push url-token revoke [通道] 撤销 URL 密钥
   qqbot-push tls          配置或关闭 HTTPS（外置证书 / 自签证书）
   qqbot-push uninstall    卸载程序与服务（加 --purge 一并删除已知配置文件）
 
@@ -97,12 +100,13 @@ EOF
 }
 
 TARGET_CHANNEL=""
+URL_TOKEN_ACTION="show"
 LAST_CONFIG_ERR=""
 STAGED_NODE_OLD=""
 
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    install|update|uninstall|bind|restart|start|stop|status|doctor|log|logs|test|token|tls|menu)
+    install|update|uninstall|bind|restart|start|stop|status|doctor|log|logs|test|token|url-token|tls|menu)
       MODE="$1"
       [[ "$MODE" == "start" ]] && MODE="restart"
       [[ "$MODE" == "logs" ]] && MODE="log"
@@ -110,6 +114,15 @@ if [[ $# -gt 0 ]]; then
       if [[ ("$MODE" == "bind" || "$MODE" == "test") && $# -gt 0 && "$1" != -* ]]; then
         TARGET_CHANNEL="$1"
         shift
+      elif [[ "$MODE" == "url-token" && $# -gt 0 && "$1" != -* ]]; then
+        if [[ "$1" == "rotate" || "$1" == "revoke" ]]; then
+          URL_TOKEN_ACTION="$1"
+          shift
+        fi
+        if [[ $# -gt 0 && "$1" != -* ]]; then
+          TARGET_CHANNEL="$1"
+          shift
+        fi
       fi
       ;;
   esac
@@ -339,6 +352,22 @@ effective_scheme() {
 # with TLS cert CN (when non-local) or local network interface IP (no external calls).
 display_push_url() {
   local scheme listen
+  if [[ -n "${QQBOT_PUBLIC_URL:-}" ]] && command -v node >/dev/null 2>&1; then
+    local public_base
+    public_base="$(QQBOT_PUBLIC_URL="$QQBOT_PUBLIC_URL" node -e '
+      try {
+        const u = new URL(process.env.QQBOT_PUBLIC_URL);
+        if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password || u.search || u.hash) process.exit(1);
+        let base = u.origin + u.pathname.replace(/\/+$/, "");
+        if (base.endsWith("/push")) base = base.slice(0, -5);
+        process.stdout.write(base);
+      } catch { process.exit(1); }
+    ' 2>/dev/null || true)"
+    if [[ -n "$public_base" ]]; then
+      printf '%s/push' "$public_base"
+      return
+    fi
+  fi
   scheme="$(effective_scheme)"
   listen="$(effective_listen)"
   if [[ "$listen" != 0.0.0.0:* && "$listen" != "*:"* && "$listen" != "[::]:"* ]]; then
@@ -822,7 +851,7 @@ const cfg = {
   max_message_chars: 4000,
   max_inflight: 20,
   send_timeout_ms: 15000,
-  rate_limit: { per_minute: 20, burst: 5 },
+  url_rate_limit: { per_minute: 10, burst: 3 },
   channels: {
     default: {
       push_token: token,
@@ -1087,6 +1116,155 @@ if (c.channels && typeof c.channels === "object" && !Array.isArray(c.channels)) 
   console.log(`  [default] push_token = ${tok || "(来自环境变量 QQBOT_WEBHOOK_TOKEN)"}`);
 }
 NODE
+}
+
+do_url_token() {
+  local action="${1:-show}" channel_name="${2:-}"
+  local cfg_file="$CONFIG_DIR/server.json"
+  if [[ ! -f "$cfg_file" ]]; then
+    err "未找到配置文件: $cfg_file"
+    return 1
+  fi
+  if [[ -n "$channel_name" && ! "$channel_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    err "无效的通道名: $channel_name"
+    return 1
+  fi
+  case "$action" in show|rotate|revoke) ;; *) err "用法: qp url-token [通道] | qp url-token rotate [通道] | qp url-token revoke [通道]"; return 2 ;; esac
+  if [[ "$action" == "rotate" || "$action" == "revoke" ]]; then
+    if [[ "$ASSUME_YES" -eq 0 ]]; then
+      if [[ ! -t 0 ]]; then
+        err "非交互轮换或撤销 URL 密钥需要显式传入 -y。"
+        return 1
+      fi
+      read -r -p "$([[ "$action" == "rotate" ]] && printf '轮换' || printf '撤销') URL 推送密钥？旧链接将立即失效。[y/N] " ans || ans="n"
+      [[ "$ans" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
+    fi
+  fi
+  ensure_tmp || return 1
+  local new_cfg token_file changed_file backup
+  new_cfg="$(mktemp "$TMP_DIR/urlcfg.XXXXXX")" || return 1
+  token_file="$(mktemp "$TMP_DIR/urltok.XXXXXX")" || { rm -f "$new_cfg"; return 1; }
+  changed_file="$(mktemp "$TMP_DIR/urlchanged.XXXXXX")" || { rm -f "$new_cfg" "$token_file"; return 1; }
+  backup="$(mktemp "$TMP_DIR/urlbak.XXXXXX")" || { rm -f "$new_cfg" "$token_file" "$changed_file"; return 1; }
+  if ! chmod 0600 "$new_cfg" "$token_file" "$changed_file" "$backup" || ! cp "$cfg_file" "$backup"; then
+    rm -f "$new_cfg" "$token_file" "$changed_file" "$backup"
+    err "无法准备安全的配置临时文件。"
+    return 1
+  fi
+  if ! QQBOT_CFG="$cfg_file" QQBOT_CH="$channel_name" URL_ACTION="$action" URL_TOKEN_OUT="$token_file" URL_CHANGED_OUT="$changed_file" node <<'NODE' > "$new_cfg"
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+let cfg;
+try { cfg = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8")); }
+catch { console.error("配置文件 JSON 无效，未作修改。"); process.exit(1); }
+if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
+  console.error("配置文件顶层必须是 JSON 对象。"); process.exit(1);
+}
+const requested = (process.env.QQBOT_CH || "").trim();
+const defaultName = String(cfg.default_channel ?? cfg.defaultChannel ?? "default").trim() || "default";
+let channelName = requested || defaultName;
+let channel;
+if (cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)) {
+  if (!Object.hasOwn(cfg.channels, channelName)) { console.error(`未找到通道: ${channelName}`); process.exit(1); }
+  channel = cfg.channels[channelName];
+} else {
+  if (requested && requested !== defaultName) { console.error(`单通道配置不存在通道: ${requested}`); process.exit(1); }
+  channelName = defaultName;
+  channel = cfg;
+}
+if (!channel || typeof channel !== "object" || Array.isArray(channel)) {
+  console.error("目标通道配置无效。"); process.exit(1);
+}
+const action = process.env.URL_ACTION;
+const old = channel.url_token ?? channel.urlToken;
+const allChannels = cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)
+  ? Object.values(cfg.channels).filter((x) => x && typeof x === "object" && !Array.isArray(x))
+  : [channel];
+const existingSecrets = new Set(allChannels.flatMap((x) => [x.push_token, x.pushToken, x.url_token, x.urlToken]).filter((x) => typeof x === "string"));
+function newUrlToken() {
+  let token;
+  do { token = randomBytes(32).toString("hex"); } while (existingSecrets.has(token));
+  return token;
+}
+let changed = false;
+if (action === "revoke") {
+  if (old != null && old !== "") changed = true;
+  delete channel.url_token;
+  delete channel.urlToken;
+  fs.writeFileSync(process.env.URL_TOKEN_OUT, "", { mode: 0o600 });
+} else if (action === "rotate" || typeof old !== "string" || !old.trim()) {
+  const token = newUrlToken();
+  delete channel.urlToken;
+  channel.url_token = token;
+  fs.writeFileSync(process.env.URL_TOKEN_OUT, token, { mode: 0o600 });
+  changed = true;
+} else {
+  if (!/^[A-Za-z0-9_-]{32,128}$/.test(old.trim())) {
+    console.error("现有 url_token 格式无效，请运行 qp url-token rotate 修复。"); process.exit(1);
+  }
+  if (allChannels.some((x) => (x.push_token ?? x.pushToken) === old.trim())) {
+    console.error("现有 url_token 与 push_token 重用；请运行 qp url-token rotate 修复。"); process.exit(1);
+  }
+  fs.writeFileSync(process.env.URL_TOKEN_OUT, old.trim(), { mode: 0o600 });
+}
+fs.writeFileSync(process.env.URL_CHANGED_OUT, changed ? "1" : "0", { mode: 0o600 });
+process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
+NODE
+  then
+    rm -f "$new_cfg" "$token_file" "$changed_file" "$backup"
+    return 1
+  fi
+  local changed
+  changed="$(<"$changed_file")"
+  if [[ "$changed" == "1" ]]; then
+    if ! write_config_atomic "$new_cfg"; then
+      rm -f "$new_cfg" "$token_file" "$changed_file" "$backup"
+      return 1
+    fi
+    local service_running=0
+    if [[ "$NO_SERVICE" -eq 0 && ( -f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push ) ]]; then
+      if [[ "$(detect_init)" == "systemd" ]] && systemctl is-active --quiet qqbot-push 2>/dev/null; then service_running=1; fi
+      if [[ "$(detect_init)" == "openrc" ]] && rc-service qqbot-push status >/dev/null 2>&1; then service_running=1; fi
+      if config_is_ready; then
+        if ! do_restart; then
+          err "服务未能加载新 URL 密钥，正在恢复旧配置。"
+          if write_config_atomic "$backup"; then do_restart >/dev/null 2>&1 || true; else err "配置回滚失败，请手动恢复 $backup"; PRESERVE_TMP=1; fi
+          rm -f "$new_cfg" "$token_file" "$changed_file"
+          [[ "${PRESERVE_TMP:-0}" -eq 1 ]] || rm -f "$backup"
+          return 1
+        fi
+      elif [[ "$service_running" -eq 1 ]]; then
+        err "配置校验失败且服务正在运行，正在恢复旧配置。"
+        if write_config_atomic "$backup"; then do_restart >/dev/null 2>&1 || true; else err "配置回滚失败，请手动恢复 $backup"; PRESERVE_TMP=1; fi
+        rm -f "$new_cfg" "$token_file" "$changed_file"
+        [[ "${PRESERVE_TMP:-0}" -eq 1 ]] || rm -f "$backup"
+        return 1
+      else
+        warn "服务尚未就绪；密钥已写入配置，启动服务后生效。"
+      fi
+    fi
+  fi
+  local url_channel_name="$channel_name"
+  if [[ -z "$url_channel_name" ]]; then
+    url_channel_name="$(QQBOT_CFG="$cfg_file" node -e '
+      try {
+        const c = JSON.parse(require("node:fs").readFileSync(process.env.QQBOT_CFG, "utf8"));
+        process.stdout.write(String(c.default_channel ?? c.defaultChannel ?? "default").trim() || "default");
+      } catch {}
+    ' 2>/dev/null || printf 'default')"
+  fi
+  if [[ "$action" == "revoke" ]]; then
+    if [[ "$changed" == "1" ]]; then ok "URL 密钥已撤销。"; else info "该通道没有 URL 密钥。"; fi
+  else
+    local url_token base_url
+    url_token="$(<"$token_file")"
+    base_url="$(display_push_url)"
+    base_url="${base_url%/push}"
+    printf '\n  通道: %s\n  URL-only 推送地址: %s/hook/%s\n' "$url_channel_name" "$base_url" "$url_token"
+    if [[ "$changed" == "1" ]]; then ok "URL 密钥已保存。"; else info "现有 URL 密钥未更改。"; fi
+    warn "该完整 URL 等同密码；仅通过 HTTPS 分享，勿放入公开日志、截图或代码仓库。"
+  fi
+  rm -f "$new_cfg" "$token_file" "$changed_file" "$backup"
 }
 
 do_test() {
@@ -1804,10 +1982,11 @@ do_menu() {
     printf '  \033[32m7.\033[0m 测试推送\n'
     printf '  \033[32m8.\033[0m 查看密钥\n'
     printf '  \033[32m9.\033[0m HTTPS 设置\n'
+    printf '  \033[32ma.\033[0m URL-only 密钥\n'
     printf '  \033[32md.\033[0m 环境自检\n\n'
     printf '  \033[90mu. 卸载\033[0m\n'
     printf '  \033[90m0. 退出\033[0m\n\n'
-    read -r -p "选择 [0-9/d/u]: " choice || break
+    read -r -p "选择 [0-9/a/d/u]: " choice || break
     printf '\n'
     case "$choice" in
       1)
@@ -1825,6 +2004,7 @@ do_menu() {
       7) do_test || true ;;
       8) do_token || true ;;
       9) do_tls || true ;;
+      a|A) do_url_token show "$TARGET_CHANNEL" || true ;;
       d|D) do_doctor || true ;;
       u|U) do_uninstall && exit 0 || true ;;
       0) exit 0 ;;
@@ -1856,6 +2036,7 @@ main() {
     log) do_log ;;
     test) do_test "$TARGET_CHANNEL" ;;
     token) do_token ;;
+    url-token) do_url_token "$URL_TOKEN_ACTION" "$TARGET_CHANNEL" ;;
     tls) do_tls ;;
     menu) do_menu ;;
   esac

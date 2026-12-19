@@ -30,7 +30,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 QQ_TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 QQ_TOKEN_HOSTS = {"api.bot.qq.com", "bots.qq.com"}

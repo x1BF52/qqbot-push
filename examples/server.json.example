@@ -5,9 +5,9 @@
   "max_message_chars": 4000,
   "max_inflight": 20,
   "send_timeout_ms": 15000,
-  "rate_limit": {
-    "per_minute": 20,
-    "burst": 5
+  "url_rate_limit": {
+    "per_minute": 10,
+    "burst": 3
   },
   "channels": {
     "default": {
@@ -27,7 +27,7 @@
       "target": "GROUP_OPENID",
       "markdown": true,
       "sanitize_urls": true,
-      "rate_limit": {
+      "url_rate_limit": {
         "per_minute": 10,
         "burst": 3
       }

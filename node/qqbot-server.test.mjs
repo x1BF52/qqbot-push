@@ -283,7 +283,7 @@ test("oversized chunked body returns 413", async () => {
   assert.equal(status, 413)
 })
 
-test("rate limit returns 429 with Retry-After and maxInflight returns 503", async () => {
+test("header-token requests bypass app rate limits while URL-token requests use their bucket and maxInflight still applies", async () => {
   let now = 1_000_000
   let markEntered
   const firstEntered = new Promise((r) => {
@@ -294,11 +294,13 @@ test("rate limit returns 429 with Retry-After and maxInflight returns 503", asyn
     releaseFirst = r
   })
   let calls = 0
+  const urlTok = "c".repeat(64)
   const cfg = loadServerConfig(
     makeTempConfig({
       max_inflight: 1,
-      rate_limit: { per_minute: 60, burst: 2 },
-      channels: { default: { ...validQq, push_token: tokDefault } },
+      channels: {
+        default: { ...validQq, push_token: tokDefault, url_token: urlTok, url_rate_limit: { per_minute: 60, burst: 2 } },
+      },
     }),
   )
   const { base } = await startServer(cfg, {
@@ -313,27 +315,125 @@ test("rate limit returns 429 with Retry-After and maxInflight returns 503", asyn
     },
   })
 
-  const send = () =>
-    fetch(`${base}/push`, {
-      method: "POST",
-      headers: { "content-type": "text/plain", authorization: `Bearer ${tokDefault}` },
-      body: "hi",
-    })
-
-  const p1 = send()
+  const sendHeader = () => fetch(`${base}/push`, {
+    method: "POST",
+    headers: { "content-type": "text/plain", authorization: `Bearer ${tokDefault}` },
+    body: "hi",
+  })
+  const p1 = sendHeader()
   await firstEntered
-  // Second concurrent request hits maxInflight=1 -> 503 (does not consume rate limit token)
-  const rBusy = await send()
+  const rBusy = await sendHeader()
   assert.equal(rBusy.status, 503)
-
   releaseFirst()
   assert.equal((await p1).status, 200)
-  // Second token in burst succeeds
-  assert.equal((await send()).status, 200)
-  // Third token exceeds burst=2 -> 429 with Retry-After
-  const r429 = await send()
+  // Valid header token remains unlimited by the per-channel app quota.
+  for (let i = 0; i < 4; i++) assert.equal((await sendHeader()).status, 200)
+
+  const sendUrl = () => fetch(`${base}/hook/${urlTok}`, {
+    method: "POST",
+    headers: { "content-type": "text/plain" },
+    body: "url-only",
+  })
+  assert.equal((await sendUrl()).status, 200)
+  assert.equal((await sendUrl()).status, 200)
+  const r429 = await sendUrl()
   assert.equal(r429.status, 429)
   assert.ok(Number(r429.headers.get("retry-after")) >= 1)
+  now += 1000
+})
+
+test("implicit default must exist and an explicit named default works", () => {
+  const channels = { ops: { ...validQq, push_token: tokOps } }
+  assert.throws(() => loadServerConfig(makeTempConfig({ channels })), /default_channel "default" is not defined/)
+  const cfg = loadServerConfig(makeTempConfig({
+    channels, default_channel: "ops", anonymousPush: { enabled: true, rateLimit: { perMinute: 2 } },
+  }))
+  assert.equal(cfg.defaultChannel, "ops")
+  assert.deepEqual(cfg.anonymousPush, { enabled: true, channel: "ops", perMinute: 2, burst: 1 })
+})
+
+test("URL capability works without headers and is never written to application logs", async () => {
+  const secret = "d".repeat(64)
+  const logs = []
+  const cfg = loadServerConfig(makeTempConfig({
+    channels: { default: { ...validQq, push_token: tokDefault, url_token: secret } },
+  }))
+  const { base } = await startServer(cfg, {
+    logFn: (line) => logs.push(line),
+    sendFn: async () => ({ ok: true }),
+  })
+  const res = await fetch(`${base}/hook/${secret}`, {
+    method: "POST",
+    headers: { "content-type": "text/plain" },
+    body: "URL-only push",
+  })
+  assert.equal(res.status, 200)
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].includes(secret), false)
+  assert.equal(logs[0].includes("/hook/"), false)
+
+  const conflicting = await fetch(`${base}/hook/${secret}`, {
+    method: "POST",
+    headers: { "content-type": "text/plain", authorization: `Bearer ${tokDefault}` },
+    body: "must reject header fallback",
+  })
+  assert.equal(conflicting.status, 401)
+})
+
+test("anonymous push is opt-in, pinned to configured channel, and strictly rate limited", async () => {
+  const sent = []
+  const cfg = loadServerConfig(makeTempConfig({
+    anonymous_push: { enabled: true, channel: "ops", rate_limit: { per_minute: 10, burst: 1 } },
+    channels: {
+      default: { ...validQq, push_token: tokDefault },
+      ops: { ...validQq, scene: "group", target: "G1", push_token: tokOps },
+    },
+  }))
+  const { base } = await startServer(cfg, {
+    sendFn: async (ch, msg) => { sent.push({ ch, msg }); return { ok: true } },
+  })
+  const post = (path, headers = {}) => fetch(`${base}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ title: "hello", body: "world", channel: "default", target: "EVIL" }),
+  })
+
+  const first = await post("/push")
+  assert.equal(first.status, 200)
+  assert.equal(sent[0].ch.target, "G1")
+  assert.equal((await post("/push")).status, 429)
+  assert.equal((await post("/push/ops")).status, 401)
+  assert.equal((await post("/push", { authorization: "Bearer wrong" })).status, 401)
+  assert.equal((await post(`/push?token=${tokDefault}`)).status, 401)
+  assert.equal(sent.length, 1)
+
+  const disabled = loadServerConfig(makeTempConfig({ channels: { default: { ...validQq, push_token: tokDefault } } }))
+  const off = await startServer(disabled)
+  const denied = await fetch(`${off.base}/push`, { method: "POST", headers: { "content-type": "text/plain" }, body: "no" })
+  assert.equal(denied.status, 401)
+})
+
+test("url_token requires strong unique URL-safe secrets; anonymous limiter has hard ceilings", () => {
+  assert.throws(() => loadServerConfig(makeTempConfig({
+    channels: { default: { ...validQq, push_token: tokDefault, url_token: "short" } },
+  })), /url_token must be a random/)
+  assert.throws(() => loadServerConfig(makeTempConfig({
+    channels: {
+      default: { ...validQq, push_token: tokDefault, url_token: "c".repeat(64) },
+      ops: { ...validQq, push_token: tokOps, url_token: "c".repeat(64) },
+    },
+  })), /url_token values must be unique/)
+  assert.throws(() => loadServerConfig(makeTempConfig({
+    channels: { default: { ...validQq, push_token: tokDefault, url_token: tokDefault } },
+  })), /url_token must not match any push_token/)
+  assert.throws(() => loadServerConfig(makeTempConfig({
+    anonymous_push: { enabled: true, rate_limit: { per_minute: 11, burst: 1 } },
+    channels: { default: { ...validQq, push_token: tokDefault } },
+  })), /cannot exceed/)
+  assert.throws(() => loadServerConfig(makeTempConfig({
+    anonymous_push: { enabled: true, channel: "missing" },
+    channels: { default: { ...validQq, push_token: tokDefault } },
+  })), /is not defined/)
 })
 
 test("logs never leak raw upstream error, token, or message body", async () => {
