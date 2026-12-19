@@ -66,7 +66,7 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
   bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh)
   bash <(wget -qO- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
 
-日常管理（安装后直接运行 qqbot-push 即可打开交互菜单）:
+日常管理（安装后直接运行 qqbot-push 或 qp 即可打开交互菜单）:
   qqbot-push              已安装时打开交互菜单；未安装时执行安装
   qqbot-push update       更新程序代码（保留配置）
   qqbot-push bind [通道]  扫码绑定 / 重新绑定 QQ 官方机器人（默认 default 通道）
@@ -517,6 +517,19 @@ install_files() {
   write_marker_meta || return 1
 
   ln -sf "$INSTALL_DIR/install.sh" "$BIN_DIR/qqbot-push"
+  if [[ ! -e "$BIN_DIR/qp" && ! -L "$BIN_DIR/qp" ]]; then
+    ln -sf "$INSTALL_DIR/install.sh" "$BIN_DIR/qp"
+  elif [[ -L "$BIN_DIR/qp" ]]; then
+    local qp_target
+    qp_target="$(readlink -f "$BIN_DIR/qp" 2>/dev/null || readlink "$BIN_DIR/qp" 2>/dev/null || true)"
+    if [[ "$qp_target" == "$INSTALL_DIR/install.sh" || "$qp_target" == "$INSTALL_DIR/"* ]]; then
+      ln -sf "$INSTALL_DIR/install.sh" "$BIN_DIR/qp"
+    else
+      warn "$BIN_DIR/qp 已指向其他程序 ($qp_target)，已跳过创建快捷命令 qp。"
+    fi
+  else
+    warn "$BIN_DIR/qp 已存在且非本脚本创建，已跳过创建快捷命令 qp。"
+  fi
   ln -sf "$INSTALL_DIR/node/qqbot-server.mjs" "$BIN_DIR/qqbot-server"
   ln -sf "$INSTALL_DIR/node/qqbot-login.mjs" "$BIN_DIR/qqbot-login"
   ln -sf "$INSTALL_DIR/node/qqbot-send.mjs" "$BIN_DIR/qqbot-send"
@@ -1599,7 +1612,7 @@ do_uninstall() {
     fi
   fi
 
-  for name in qqbot-push qqbot-server qqbot-login qqbot-send; do
+  for name in qqbot-push qp qqbot-server qqbot-login qqbot-send; do
     local link="$BIN_DIR/$name"
     if [[ -L "$link" ]]; then
       local target
@@ -1689,7 +1702,7 @@ do_install_or_update() {
   printf '  目录: %s\n' "$INSTALL_DIR"
   printf '  配置: %s/server.json\n' "$CONFIG_DIR"
   printf '  地址: %s://%s\n' "$(effective_scheme)" "$listen_now"
-  printf '  命令: qqbot-push\n'
+  printf '  命令: qqbot-push（快捷命令: qp）\n'
   if [[ "$NEW_CONFIG_CREATED" -eq 1 ]]; then
     printf '  密钥: qqbot-push token\n'
   fi

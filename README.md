@@ -23,7 +23,7 @@ apk add --no-cache bash curl
 f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/install.sh -o "$f" && bash "$f"; rm -f "$f"
 ```
 
-安装完成后运行 `qqbot-push` 打开交互菜单，或直接执行：
+安装完成后运行 `qqbot-push`（或快捷命令 `qp`）打开交互菜单，或直接执行：
 
 ```bash
 qqbot-push bind            # 扫码绑定 QQ 官方机器人（加通道名如 bind ops 可绑定指定通道）

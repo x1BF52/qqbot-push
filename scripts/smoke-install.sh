@@ -16,7 +16,7 @@ bash "$ROOT_DIR/install.sh" install --local --no-service -y \
 
 grep -qx "TYPE=install" "$APP/.qqbot-push-managed"
 grep -qx "TYPE=config" "$ETC/.qqbot-push-managed"
-[[ -f "$ETC/server.json" && -x "$BIN/qqbot-push" ]]
+[[ -f "$ETC/server.json" && -x "$BIN/qqbot-push" && -x "$BIN/qp" ]]
 
 echo "2) --check fails on blank credentials, passes on valid config..."
 ! node "$APP/node/qqbot-server.mjs" --check --config "$ETC/server.json" >/dev/null 2>&1
@@ -33,9 +33,9 @@ node -e '
 
 node "$APP/node/qqbot-server.mjs" --check --config "$ETC/server.json" | grep -q "config ok:"
 
-echo "3) doctor runs cleanly on valid config, and invalid channel name is rejected..."
-"$BIN/qqbot-push" doctor >/dev/null
-! "$BIN/qqbot-push" bind "a/b" >/dev/null 2>&1
+echo "3) doctor runs cleanly on valid config (via qp alias), and invalid channel name is rejected..."
+"$BIN/qp" doctor >/dev/null
+! "$BIN/qp" bind "a/b" >/dev/null 2>&1
 
 echo "4) Local update preserves config and leaves no .node.old leftovers..."
 "$BIN/qqbot-push" update --local --no-service -y >/dev/null
@@ -46,8 +46,8 @@ echo "5) Uninstall refuses config-marked directory as install dir..."
 ! bash "$ROOT_DIR/install.sh" uninstall -y --no-service --dir "$ETC" --config-dir "$SMOKE/other" >/dev/null 2>&1
 [[ -d "$ETC" && -f "$ETC/server.json" ]]
 
-echo "6) Uninstall --purge removes managed install and config dirs..."
+echo "6) Uninstall --purge removes managed install, config dirs, and qp alias..."
 "$BIN/qqbot-push" uninstall -y --purge >/dev/null
-[[ ! -d "$APP" && ! -d "$ETC" ]]
+[[ ! -d "$APP" && ! -d "$ETC" && ! -L "$BIN/qp" ]]
 
 echo "OK: install.sh smoke test passed."
