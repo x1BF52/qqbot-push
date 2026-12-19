@@ -335,6 +335,68 @@ effective_scheme() {
   fi
 }
 
+# Build a copy-ready push URL; replaces wildcard binds (0.0.0.0 / * / [::])
+# with TLS cert CN (when non-local) or local network interface IP (no external calls).
+display_push_url() {
+  local scheme listen
+  scheme="$(effective_scheme)"
+  listen="$(effective_listen)"
+  if [[ "$listen" != 0.0.0.0:* && "$listen" != "*:"* && "$listen" != "[::]:"* ]]; then
+    printf '%s://%s/push' "$scheme" "$listen"
+    return
+  fi
+  local port="${listen##*:}"
+  local host=""
+  if [[ "$scheme" == "https" ]] && command -v openssl >/dev/null 2>&1; then
+    local cert_p
+    cert_p="$(read_cfg_tls_cert)"
+    if [[ -n "$cert_p" && -r "$cert_p" ]]; then
+      local cn
+      cn="$(openssl x509 -subject -nameopt RFC2253 -noout -in "$cert_p" 2>/dev/null \
+        | sed -n 's/.*CN=\([^,]*\).*/\1/p' | head -n 1 || true)"
+      if [[ -n "$cn" && "$cn" != "localhost" && "$cn" != "127.0.0.1" && "$cn" != "::1" && "$cn" != *"*"* ]]; then
+        host="$cn"
+      fi
+    fi
+  fi
+  if [[ -z "$host" ]] && command -v node >/dev/null 2>&1; then
+    local prefer_v6=0
+    [[ "$listen" == "[::]:"* ]] && prefer_v6=1
+    host="$(QQBOT_PREFER_V6="$prefer_v6" node -e '
+      const os = require("node:os");
+      const preferV6 = process.env.QQBOT_PREFER_V6 === "1";
+      const isPrivateV4 = (ip) =>
+        /^127\./.test(ip) || /^10\./.test(ip) || /^192\.168\./.test(ip) ||
+        /^169\.254\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+        /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(ip);
+      const isPublicV6 = (ip) => {
+        const s = ip.toLowerCase();
+        return s !== "::1" && !s.startsWith("fe80:") && !s.startsWith("fc") && !s.startsWith("fd");
+      };
+      let pub4 = "", lan4 = "", pub6 = "";
+      for (const addrs of Object.values(os.networkInterfaces())) {
+        for (const a of addrs || []) {
+          if (a.internal) continue;
+          if (a.family === "IPv4") {
+            if (!isPrivateV4(a.address) && !pub4) pub4 = a.address;
+            else if (!lan4) lan4 = a.address;
+          } else if (a.family === "IPv6" && isPublicV6(a.address) && !pub6) {
+            pub6 = a.address;
+          }
+        }
+      }
+      const pick = preferV6 ? (pub6 || pub4 || lan4) : (pub4 || lan4 || pub6);
+      if (pick) process.stdout.write(pick);
+    ' 2>/dev/null || true)"
+  fi
+  if [[ -z "$host" ]]; then
+    host="<你的服务器IP>"
+  elif [[ "$host" == *:* && "$host" != \[*\] ]]; then
+    host="[${host}]"
+  fi
+  printf '%s://%s:%s/push' "$scheme" "$host" "$port"
+}
+
 service_state_label() {
   local init_sys
   init_sys="$(detect_init)"
@@ -974,7 +1036,8 @@ do_status() {
   init_sys="$(detect_init)"
   printf '  安装目录: %s\n' "$INSTALL_DIR"
   printf '  配置文件: %s/server.json\n' "$CONFIG_DIR"
-  printf '  监听地址: %s://%s\n' "$(effective_scheme)" "$(effective_listen)"
+  printf '  推送地址: %s\n' "$(display_push_url)"
+  printf '  监听绑定: %s\n' "$(effective_listen)"
   printf '  服务状态: %b\n' "$(service_state_label)"
   if [[ "$init_sys" == "systemd" && -f /etc/systemd/system/qqbot-push.service ]]; then
     printf '\n'
@@ -1004,6 +1067,7 @@ do_token() {
     read -r -p "在终端显示推送密钥？[y/N] " ans || ans="n"
     [[ "$ans" =~ ^[Yy]$ ]] || return 0
   fi
+  printf '  推送地址: %s\n' "$(display_push_url)"
   QQBOT_CFG="$cfg_file" node <<'NODE'
 const fs = require("node:fs");
 let c;
@@ -1701,7 +1765,7 @@ do_install_or_update() {
   printf '\n\033[1;32m%s\033[0m\n' "$([[ "$action" == "update" ]] && echo "更新完成" || echo "安装完成")"
   printf '  目录: %s\n' "$INSTALL_DIR"
   printf '  配置: %s/server.json\n' "$CONFIG_DIR"
-  printf '  地址: %s://%s\n' "$(effective_scheme)" "$listen_now"
+  printf '  地址: %s\n' "$(display_push_url)"
   printf '  命令: qqbot-push（快捷命令: qp）\n'
   if [[ "$NEW_CONFIG_CREATED" -eq 1 ]]; then
     printf '  密钥: qqbot-push token\n'
@@ -1729,7 +1793,7 @@ do_menu() {
   while true; do
     banner
     printf '  状态: %b\n' "$(service_state_label)"
-    printf '  地址: %s://%s\n' "$(effective_scheme)" "$(effective_listen)"
+    printf '  地址: %s\n' "$(display_push_url)"
     printf '  配置: %s/server.json\n\n' "$CONFIG_DIR"
     printf '  \033[32m1.\033[0m 更新程序\n'
     printf '  \033[32m2.\033[0m 绑定 QQ\n'
