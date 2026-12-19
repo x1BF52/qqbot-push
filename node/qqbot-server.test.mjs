@@ -522,6 +522,15 @@ test("client disconnect aborts upstream sendFn signal", async () => {
   assert.equal(await abortedPromise, true)
 })
 
+test("CLI help explains which routes allow requests without auth headers", () => {
+  for (const flag of ["-h", "--help"]) {
+    const help = execFileSync(process.execPath, ["./qqbot-server.mjs", flag], { cwd: testDir, encoding: "utf8" })
+    assert.match(help, /\/push requires an auth header unless anonymous_push is explicitly enabled/)
+    assert.match(help, /\/push\/:channel always requires an auth header/)
+    assert.match(help, /\/hook\/:url_token .*rate limited/)
+  }
+})
+
 test("CLI rejects missing --config and unknown flags", () => {
   for (const args of [[], ["--unknown"], ["--config"]]) {
     let status = 0

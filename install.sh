@@ -1118,6 +1118,10 @@ if (c.channels && typeof c.channels === "object" && !Array.isArray(c.channels)) 
 NODE
 }
 
+has_managed_service() {
+  [[ "$NO_SERVICE" -eq 0 && ( -f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push ) ]]
+}
+
 do_url_token() {
   local action="${1:-show}" channel_name="${2:-}"
   local cfg_file="$CONFIG_DIR/server.json"
@@ -1221,26 +1225,35 @@ NODE
       rm -f "$new_cfg" "$token_file" "$changed_file" "$backup"
       return 1
     fi
-    local service_running=0
-    if [[ "$NO_SERVICE" -eq 0 && ( -f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push ) ]]; then
+    local service_running=0 rollback=0
+    if has_managed_service; then
       if [[ "$(detect_init)" == "systemd" ]] && systemctl is-active --quiet qqbot-push 2>/dev/null; then service_running=1; fi
       if [[ "$(detect_init)" == "openrc" ]] && rc-service qqbot-push status >/dev/null 2>&1; then service_running=1; fi
       if config_is_ready; then
         if ! do_restart; then
           err "服务未能加载新 URL 密钥，正在恢复旧配置。"
-          if write_config_atomic "$backup"; then do_restart >/dev/null 2>&1 || true; else err "配置回滚失败，请手动恢复 $backup"; PRESERVE_TMP=1; fi
-          rm -f "$new_cfg" "$token_file" "$changed_file"
-          [[ "${PRESERVE_TMP:-0}" -eq 1 ]] || rm -f "$backup"
-          return 1
+          rollback=1
         fi
       elif [[ "$service_running" -eq 1 ]]; then
         err "配置校验失败且服务正在运行，正在恢复旧配置。"
-        if write_config_atomic "$backup"; then do_restart >/dev/null 2>&1 || true; else err "配置回滚失败，请手动恢复 $backup"; PRESERVE_TMP=1; fi
-        rm -f "$new_cfg" "$token_file" "$changed_file"
-        [[ "${PRESERVE_TMP:-0}" -eq 1 ]] || rm -f "$backup"
-        return 1
+        rollback=1
       else
-        warn "服务尚未就绪；密钥已写入配置，启动服务后生效。"
+        warn "服务尚未就绪，密钥已写入配置，启动服务后生效。"
+      fi
+      if [[ "$rollback" -eq 1 ]]; then
+        rm -f "$new_cfg" "$token_file" "$changed_file"
+        if ! write_config_atomic "$backup"; then
+          PRESERVE_TMP=1
+          err "配置回滚失败，请手动恢复 $backup"
+        else
+          rm -f "$backup"
+          if ! do_restart; then
+            err "旧配置已恢复，但服务重启失败。请运行 qp log 查看日志，排查后执行 qp restart。"
+          else
+            info "旧配置已恢复，服务已重新启动。"
+          fi
+        fi
+        return 1
       fi
     fi
   fi
@@ -1366,7 +1379,7 @@ do_doctor() {
   local state_lbl managed_svc=0 svc_running=0
   state_lbl="$(service_state_label)"
   printf '  服务状态: %b\n' "$state_lbl"
-  if [[ "$NO_SERVICE" -eq 0 && (-f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push) ]]; then
+  if has_managed_service; then
     managed_svc=1
     if [[ "$(detect_init)" == "systemd" ]] && systemctl is-active --quiet qqbot-push 2>/dev/null; then
       svc_running=1

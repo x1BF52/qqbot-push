@@ -6,7 +6,7 @@
 ![Node.js >= 20.3](https://img.shields.io/badge/Node.js-%3E%3D20.3-339933?logo=nodedotjs&logoColor=white)
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
-![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-orange)
+![Version v0.5.1](https://img.shields.io/badge/version-v0.5.1-orange)
 ![License MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 ## 🚀 一键安装
@@ -18,8 +18,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/main/insta
 # wget 一键安装
 bash <(wget -qO- https://github.com/x1BF52/qqbot-push/raw/main/install.sh)
 
-# 锁定版本标签安装（当前 v0.5.0）
-bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/v0.5.0/install.sh) --branch v0.5.0
+# 锁定版本标签安装（当前 v0.5.1）
+bash <(curl -fsSL https://raw.githubusercontent.com/x1BF52/qqbot-push/v0.5.1/install.sh) --branch v0.5.1
 
 # Alpine（默认 ash 不支持 <()）
 apk add --no-cache bash curl
@@ -493,7 +493,7 @@ const cred = await qrConnect({
 
 - 默认仅监听 `127.0.0.1:7319`；缺少 `push_token` 或使用占位符 token 拒绝启动；不支持 URL query 传 token。
 - 全链路禁用重定向，强制 HTTPS 与官方域名白名单（API：`api.bot.qq.com` / `sandbox.api.sgroup.qq.com`；取 token：`api.bot.qq.com` / `bots.qq.com`）。
-- 配置文件以 `0600` 原子写入；安装脚本创建的 `server.json` 权限为 `0640 root:qqbot`。
+- 安装脚本会原子写入 `server.json`。以 root 安装系统服务且服务账户存在时，默认权限为 `0640 root:qqbot`。非 root 安装或使用 `--no-service` 时，权限为 `0600`，仅文件所有者可读写。
 - 日志脱敏：不记录 token、消息正文或 AppSecret，仅记录时间、`req_id`、`channel`、`status`、`ms`、`error`、`upstream_status` 与纯数字 `qq_code`。
 - 请求体限制 64 KiB、消息上限 4000 字符、并发上限 20、每通道令牌桶限流、发送超时 15 秒（均可在 `server.json` 调整）。
 - 鉴权使用常量时间比较，错误 token 与未知通道统一返回 `401`，避免通道枚举。
@@ -667,6 +667,6 @@ cd node && node --test
 
 [MIT License](LICENSE)。代码抽取自 [x1BF52/tgq](https://github.com/x1BF52/tgq) 与 [x1BF52/magpie-notify-qqbot](https://github.com/x1BF52/magpie-notify-qqbot)。
 
-仓库：[https://github.com/x1BF52/qqbot-push](https://github.com/x1BF52/qqbot-push) · 当前版本：`v0.5.0`
+仓库：[https://github.com/x1BF52/qqbot-push](https://github.com/x1BF52/qqbot-push) · 当前版本：`v0.5.1`
 
 </details>

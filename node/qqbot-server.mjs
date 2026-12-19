@@ -21,7 +21,7 @@ export const DEFAULT_URL_RATE_PER_MINUTE = 10
 export const DEFAULT_URL_RATE_BURST = 3
 export const DEFAULT_ANONYMOUS_RATE_PER_MINUTE = 3
 export const DEFAULT_ANONYMOUS_RATE_BURST = 1
-const SERVER_VERSION = "0.5.0"
+const SERVER_VERSION = "0.5.1"
 
 function sha256Buf(text) {
   return createHash("sha256").update(String(text), "utf8").digest()
