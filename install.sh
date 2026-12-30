@@ -76,7 +76,8 @@ qqbot-push 一键安装 / 管理脚本（Node.js Webhook -> QQ 转发器）
   qqbot-push doctor       全面自检（配置/服务/证书/健康接口，不发消息）
   qqbot-push log          查看最近 30 条日志
   qqbot-push test [通道]  发送一条测试推送（默认 default 通道）
-  qqbot-push token        查看已配置通道的 push_token
+  qqbot-push stats [--json] 按发送量排行查看 Token 与 Bot 统计
+  qqbot-push token        查看已配置 Token / 通道的 push_token（支持 list/show/add/rm/rotate）
   qqbot-push url-token [通道] 生成或查看只填 URL 的推送密钥
   qqbot-push url-token rotate [通道] 轮换 URL 密钥
   qqbot-push url-token revoke [通道] 撤销 URL 密钥
@@ -101,12 +102,14 @@ EOF
 
 TARGET_CHANNEL=""
 URL_TOKEN_ACTION="show"
+STATS_JSON=0
+declare -a TOKEN_ARGS=()
 LAST_CONFIG_ERR=""
 STAGED_NODE_OLD=""
 
 if [[ $# -gt 0 ]]; then
   case "$1" in
-    install|update|uninstall|bind|restart|start|stop|status|doctor|log|logs|test|token|url-token|tls|menu)
+    install|update|uninstall|bind|restart|start|stop|status|doctor|log|logs|test|stats|token|url-token|tls|menu)
       MODE="$1"
       [[ "$MODE" == "start" ]] && MODE="restart"
       [[ "$MODE" == "logs" ]] && MODE="log"
@@ -115,7 +118,7 @@ if [[ $# -gt 0 ]]; then
         TARGET_CHANNEL="$1"
         shift
       elif [[ "$MODE" == "url-token" && $# -gt 0 && "$1" != -* ]]; then
-        if [[ "$1" == "rotate" || "$1" == "revoke" ]]; then
+        if [[ "$1" == "show" || "$1" == "rotate" || "$1" == "revoke" ]]; then
           URL_TOKEN_ACTION="$1"
           shift
         fi
@@ -123,6 +126,18 @@ if [[ $# -gt 0 ]]; then
           TARGET_CHANNEL="$1"
           shift
         fi
+      elif [[ "$MODE" == "token" ]]; then
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --dir|--bin|--config-dir|--listen|--repo|--branch|--gh-proxy|--dir=*|--bin=*|--config-dir=*|--listen=*|--repo=*|--branch=*|--gh-proxy=*|--local|--no-service|-y|--yes|-h|--help)
+              break
+              ;;
+            *)
+              TOKEN_ARGS+=("$1")
+              shift
+              ;;
+          esac
+        done
       fi
       ;;
   esac
@@ -146,13 +161,21 @@ while [[ $# -gt 0 ]]; do
     --gh-proxy=*) GH_PROXY="${1#*=}"; shift ;;
     --local) LOCAL=1; shift ;;
     --no-service) NO_SERVICE=1; NO_SERVICE_EXPLICIT=1; shift ;;
-    --install) MODE="install"; shift ;;
-    --update) MODE="update"; shift ;;
-    --uninstall) MODE="uninstall"; shift ;;
+    --json) STATS_JSON=1; shift ;;
+    --install) [[ -z "$MODE" ]] && MODE="install" || { err "参数 --install 与子命令 $MODE 冲突"; exit 1; }; shift ;;
+    --update) [[ -z "$MODE" ]] && MODE="update" || { err "参数 --update 与子命令 $MODE 冲突"; exit 1; }; shift ;;
+    --uninstall) [[ -z "$MODE" ]] && MODE="uninstall" || { err "参数 --uninstall 与子命令 $MODE 冲突"; exit 1; }; shift ;;
     --purge) PURGE=1; shift ;;
     -y|--yes) ASSUME_YES=1; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) err "未知参数: $1"; usage; exit 1 ;;
+    *)
+      if [[ "$MODE" == "token" ]]; then
+        TOKEN_ARGS+=("$1")
+        shift
+      else
+        err "未知参数: $1"; usage; exit 1
+      fi
+      ;;
   esac
 done
 
@@ -537,6 +560,8 @@ install_files() {
     qqbot-send.mjs
     qqbot-server.mjs
     qr-matrix.mjs
+    smtp.mjs
+    stats.mjs
     package.json
   )
   for f in "${runtime_files[@]}"; do
@@ -633,7 +658,7 @@ ensure_service_user() {
   fi
   info "创建运行用户: $SERVICE_USER"
   if command -v useradd >/dev/null 2>&1; then
-    useradd --system --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+    useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
   elif command -v adduser >/dev/null 2>&1; then
     grep -q "^${SERVICE_USER}:" /etc/group || addgroup -S "$SERVICE_USER"
     adduser -S -D -H -G "$SERVICE_USER" -s /sbin/nologin "$SERVICE_USER"
@@ -701,26 +726,73 @@ if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
   console.error("现有 server.json 顶层必须是 JSON 对象，未作修改。");
   process.exit(1);
 }
-if (!cfg.channels || typeof cfg.channels !== "object" || Array.isArray(cfg.channels)) {
-  console.error("现有 server.json 缺少 channels 对象，未作修改。");
-  process.exit(1);
-}
 const b = JSON.parse(fs.readFileSync(process.env.QQBOT_BOUND, "utf8"));
-const rawDef = cfg.default_channel ?? cfg.defaultChannel;
-const chName = (process.env.QQBOT_CH || "").trim() || (typeof rawDef === "string" && rawDef.trim()) || "default";
-const cur = (cfg.channels[chName] && typeof cfg.channels[chName] === "object") ? cfg.channels[chName] : {};
-const existingTok = cur.push_token ?? cur.pushToken;
-const pushToken = (typeof existingTok === "string" && existingTok.trim()) ? existingTok : crypto.randomBytes(32).toString("hex");
-cfg.channels[chName] = {
-  ...cur,
-  push_token: pushToken,
-  app_id: b.app_id || "",
-  app_secret: b.app_secret || "",
-  scene: "c2c",
-  target: b.target || "",
-  markdown: cur.markdown ?? true,
-  sanitize_urls: cur.sanitize_urls ?? true,
-};
+const isV2 = cfg.tokens && typeof cfg.tokens === "object" && !Array.isArray(cfg.tokens);
+if (isV2) {
+  if (!cfg.bots || typeof cfg.bots !== "object" || Array.isArray(cfg.bots)) cfg.bots = {};
+  const rawDef = cfg.default_token ?? cfg.defaultToken;
+  const tokName = (process.env.QQBOT_CH || "").trim()
+    || (typeof rawDef === "string" && rawDef.trim())
+    || (Object.hasOwn(cfg.tokens, "default") ? "default" : Object.keys(cfg.tokens)[0])
+    || "default";
+  const curTok = Object.hasOwn(cfg.tokens, tokName) && cfg.tokens[tokName] && typeof cfg.tokens[tokName] === "object"
+    ? cfg.tokens[tokName]
+    : {};
+  const targets = Array.isArray(curTok.targets) ? [...curTok.targets] : [];
+  let qqIdx = targets.findIndex((t) => t && typeof t === "object" && (!t.type || String(t.type).toLowerCase() === "qq"));
+  let botId = qqIdx >= 0 && typeof targets[qqIdx].bot === "string" && targets[qqIdx].bot.trim()
+    ? targets[qqIdx].bot.trim()
+    : (Object.keys(cfg.bots)[0] || "main");
+  const curBot = Object.hasOwn(cfg.bots, botId) && cfg.bots[botId] && typeof cfg.bots[botId] === "object"
+    ? cfg.bots[botId]
+    : {};
+  cfg.bots[botId] = {
+    ...curBot,
+    app_id: b.app_id || "",
+    app_secret: b.app_secret || "",
+  };
+  const prevTarget = qqIdx >= 0 && targets[qqIdx] && typeof targets[qqIdx] === "object" ? { ...targets[qqIdx] } : {};
+  for (const k of ["group_openid", "groupOpenid", "channel_id", "channelId", "guild_id", "guildId", "target_type", "targetType", "target_id", "targetId", "openid", "user_openid", "userOpenid"]) {
+    delete prevTarget[k];
+  }
+  const nextTarget = { ...prevTarget, type: "qq", bot: botId, scene: "c2c", target: b.target || "" };
+  if (qqIdx >= 0) targets[qqIdx] = nextTarget;
+  else targets.unshift(nextTarget);
+  const existingTok = curTok.push_token ?? curTok.pushToken;
+  const pushToken = (typeof existingTok === "string" && existingTok.trim()) ? existingTok : crypto.randomBytes(32).toString("hex");
+  delete curTok.pushToken;
+  cfg.tokens[tokName] = { ...curTok, push_token: pushToken, targets };
+} else if (cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)) {
+  const rawDef = cfg.default_channel ?? cfg.defaultChannel;
+  const chName = (process.env.QQBOT_CH || "").trim() || (typeof rawDef === "string" && rawDef.trim()) || "default";
+  const cur = (Object.hasOwn(cfg.channels, chName) && cfg.channels[chName] && typeof cfg.channels[chName] === "object")
+    ? { ...cfg.channels[chName] }
+    : {};
+  const existingTok = cur.push_token ?? cur.pushToken;
+  const pushToken = (typeof existingTok === "string" && existingTok.trim()) ? existingTok : crypto.randomBytes(32).toString("hex");
+  for (const k of ["pushToken", "group_openid", "groupOpenid", "channel_id", "channelId", "guild_id", "guildId", "target_type", "targetType"]) {
+    delete cur[k];
+  }
+  cfg.channels[chName] = {
+    ...cur,
+    push_token: pushToken,
+    app_id: b.app_id || "",
+    app_secret: b.app_secret || "",
+    scene: "c2c",
+    target: b.target || "",
+    markdown: cur.markdown ?? true,
+    sanitize_urls: cur.sanitize_urls ?? true,
+  };
+} else {
+  // Single-channel qqbot.json
+  for (const k of ["group_openid", "groupOpenid", "channel_id", "channelId", "guild_id", "guildId", "target_type", "targetType"]) {
+    delete cfg[k];
+  }
+  cfg.app_id = b.app_id || "";
+  cfg.app_secret = b.app_secret || "";
+  cfg.scene = "c2c";
+  cfg.target = b.target || "";
+}
 process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
 NODE
   then
@@ -738,8 +810,8 @@ NODE
 do_bind() {
   local auto_restart="${1:-1}"
   local target_ch="${2:-$TARGET_CHANNEL}"
-  if [[ -n "$target_ch" && ! "$target_ch" =~ ^[A-Za-z0-9._-]+$ ]]; then
-    err "无效的通道名: $target_ch（仅允许字母、数字、.、_、-）"
+  if [[ -n "$target_ch" && ( ! "$target_ch" =~ ^[A-Za-z0-9._-]+$ || "$target_ch" == "__proto__" || "$target_ch" == "constructor" || "$target_ch" == "prototype" ) ]]; then
+    err "无效的通道名: $target_ch（仅允许字母、数字、.、_、-，且不能为保留字）"
     return 1
   fi
   if ! is_installed; then
@@ -751,21 +823,34 @@ do_bind() {
     err "未找到配置文件: $cfg_file"
     return 1
   fi
-  # Warn before overwriting a non-c2c channel (explicit scene or inferred from group/channel/guild fields)
+  # Warn before overwriting a non-c2c channel/target (v2 tokens, v1 channels, or single-channel)
   local cur_scene=""
   cur_scene="$(QQBOT_CFG="$cfg_file" QQBOT_CH="$target_ch" node -e '
     const fs = require("node:fs");
     try {
       const c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
-      const rawDef = c.default_channel ?? c.defaultChannel;
-      const name = (process.env.QQBOT_CH || "").trim() || (typeof rawDef === "string" && rawDef.trim()) || "default";
-      const ch = c.channels && c.channels[name];
-      if (!ch || typeof ch !== "object") process.exit(0);
-      let s = String(ch.scene ?? ch.target_type ?? ch.targetType ?? "").trim().toLowerCase();
+      const req = (process.env.QQBOT_CH || "").trim();
+      let obj = null;
+      if (c.tokens && typeof c.tokens === "object" && !Array.isArray(c.tokens)) {
+        const rawDef = c.default_token ?? c.defaultToken;
+        const name = req || (typeof rawDef === "string" && rawDef.trim()) || (Object.hasOwn(c.tokens, "default") ? "default" : Object.keys(c.tokens)[0]);
+        const tk = Object.hasOwn(c.tokens, name) ? c.tokens[name] : null;
+        if (tk && Array.isArray(tk.targets)) {
+          obj = tk.targets.find((t) => t && typeof t === "object" && (!t.type || String(t.type).toLowerCase() === "qq")) || null;
+        }
+      } else if (c.channels && typeof c.channels === "object" && !Array.isArray(c.channels)) {
+        const rawDef = c.default_channel ?? c.defaultChannel;
+        const name = req || (typeof rawDef === "string" && rawDef.trim()) || "default";
+        obj = Object.hasOwn(c.channels, name) ? c.channels[name] : null;
+      } else {
+        obj = c;
+      }
+      if (!obj || typeof obj !== "object") process.exit(0);
+      let s = String(obj.scene ?? obj.target_type ?? obj.targetType ?? "").trim().toLowerCase();
       if (!s) {
-        if (String(ch.group_openid ?? ch.groupOpenid ?? "").trim()) s = "group";
-        else if (String(ch.channel_id ?? ch.channelId ?? "").trim()) s = "channel";
-        else if (String(ch.guild_id ?? ch.guildId ?? "").trim()) s = "dms";
+        if (String(obj.group_openid ?? obj.groupOpenid ?? "").trim()) s = "group";
+        else if (String(obj.channel_id ?? obj.channelId ?? "").trim()) s = "channel";
+        else if (String(obj.guild_id ?? obj.guildId ?? "").trim()) s = "dms";
       }
       if (s) process.stdout.write(s);
     } catch {}
@@ -840,27 +925,48 @@ init_config() {
   local tmp_cfg
   tmp_cfg="$(mktemp "$TMP_DIR/init.XXXXXX")" || return 1
   chmod 0600 "$tmp_cfg" || { rm -f "$tmp_cfg"; return 1; }
+  local init_stats_file
+  init_stats_file="$(default_stats_file)"
   # Generate random 32-byte push_token inside Node so it never appears in process argv
-  if ! QQBOT_LISTEN="$LISTEN_ADDR" node <<'NODE' > "$tmp_cfg"
+  if ! QQBOT_LISTEN="$LISTEN_ADDR" QQBOT_STATS_FILE="$init_stats_file" node <<'NODE' > "$tmp_cfg"
 const { randomBytes } = require("node:crypto");
 const token = randomBytes(32).toString("hex");
 const cfg = {
   listen: process.env.QQBOT_LISTEN || "127.0.0.1:7319",
-  default_channel: "default",
+  default_token: "default",
   max_body_bytes: 65536,
   max_message_chars: 4000,
   max_inflight: 20,
   send_timeout_ms: 15000,
+  rate_limit: { per_minute: 20, burst: 5 },
+  bot_rate_limit: { per_minute: 30, burst: 8 },
   url_rate_limit: { per_minute: 10, burst: 3 },
-  channels: {
-    default: {
-      push_token: token,
+  stats: {
+    file: process.env.QQBOT_STATS_FILE || "/var/lib/qqbot-push/stats.json",
+    flush_interval_ms: 30000,
+    http_endpoint: false,
+  },
+  bots: {
+    main: {
       app_id: "",
       app_secret: "",
-      scene: "c2c",
-      target: "",
-      markdown: true,
-      sanitize_urls: true,
+    },
+  },
+  tokens: {
+    default: {
+      push_token: token,
+      content: {
+        markdown: true,
+        sanitize_urls: true,
+      },
+      targets: [
+        {
+          type: "qq",
+          bot: "main",
+          scene: "c2c",
+          target: "",
+        },
+      ],
     },
   },
 };
@@ -890,15 +996,51 @@ NODE
   fi
 }
 
+is_missing_qq_cred_err() {
+  local e="${1:-$LAST_CONFIG_ERR}"
+  [[ "$e" == *"invalid QQ Bot configuration"* || "$e" == *"invalid QQ Bot credentials"* || "$e" == *"invalid QQ target configuration"* ]]
+}
+
 config_is_ready() {
   local cfg_file="$CONFIG_DIR/server.json"
+  local env_file="$CONFIG_DIR/env"
   LAST_CONFIG_ERR=""
   if [[ ! -f "$cfg_file" ]]; then
     LAST_CONFIG_ERR="未找到配置文件: $cfg_file"
     return 1
   fi
   local out=""
-  if out="$(node "$INSTALL_DIR/node/qqbot-server.mjs" --check --config "$cfg_file" 2>&1)"; then
+  if out="$(QQBOT_SERVER_JS="$INSTALL_DIR/node/qqbot-server.mjs" QQBOT_CFG="$cfg_file" QQBOT_ENV_FILE="$env_file" node -e '
+    const fs = require("node:fs");
+    const { spawnSync } = require("node:child_process");
+    const env = { ...process.env };
+    const ef = process.env.QQBOT_ENV_FILE;
+    if (ef && fs.existsSync(ef)) {
+      try {
+        for (const rawLine of fs.readFileSync(ef, "utf8").split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith("#")) continue;
+          const cleaned = line.startsWith("export ") ? line.slice(7).trim() : line;
+          const eq = cleaned.indexOf("=");
+          if (eq <= 0) continue;
+          const k = cleaned.slice(0, eq).trim();
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || Object.hasOwn(env, k)) continue;
+          let v = cleaned.slice(eq + 1).trim();
+          if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("\x27") && v.endsWith("\x27"))) {
+            v = v.slice(1, -1);
+          }
+          env[k] = v;
+        }
+      } catch {}
+    }
+    const r = spawnSync(process.execPath, [process.env.QQBOT_SERVER_JS, "--check", "--config", process.env.QQBOT_CFG], {
+      env,
+      encoding: "utf8",
+    });
+    if (r.stdout) process.stdout.write(r.stdout);
+    if (r.stderr) process.stderr.write(r.stderr);
+    process.exit(r.status ?? 1);
+  ' 2>&1)"; then
     return 0
   fi
   LAST_CONFIG_ERR="${out%%$'\n'*}"
@@ -915,14 +1057,17 @@ render_deploy_template() {
   QQBOT_DIR="$INSTALL_DIR" QQBOT_CFG_DIR="$CONFIG_DIR" QQBOT_CFG="$cfg_file" QQBOT_USER="$SERVICE_USER" \
   node -e '
     const fs = require("node:fs");
-    let s = fs.readFileSync(process.env.QQBOT_TPL, "utf8");
-    s = s.replaceAll("/usr/bin/node", process.env.QQBOT_NODE);
-    s = s.replaceAll("/opt/qqbot-push", process.env.QQBOT_DIR);
-    s = s.replaceAll("/etc/qqbot-push/server.json", process.env.QQBOT_CFG);
-    s = s.replaceAll("/etc/qqbot-push", process.env.QQBOT_CFG_DIR);
-    s = s.replaceAll("User=qqbot", "User=" + process.env.QQBOT_USER);
-    s = s.replaceAll("Group=qqbot", "Group=" + process.env.QQBOT_USER);
-    s = s.replaceAll("qqbot:qqbot", process.env.QQBOT_USER + ":" + process.env.QQBOT_USER);
+    const repl = {
+      "/usr/bin/node": process.env.QQBOT_NODE,
+      "/opt/qqbot-push": process.env.QQBOT_DIR,
+      "/etc/qqbot-push/server.json": process.env.QQBOT_CFG,
+      "/etc/qqbot-push": process.env.QQBOT_CFG_DIR,
+      "User=qqbot": "User=" + process.env.QQBOT_USER,
+      "Group=qqbot": "Group=" + process.env.QQBOT_USER,
+      "qqbot:qqbot": process.env.QQBOT_USER + ":" + process.env.QQBOT_USER,
+    };
+    const re = /\/usr\/bin\/node|\/opt\/qqbot-push|\/etc\/qqbot-push\/server\.json|\/etc\/qqbot-push|User=qqbot|Group=qqbot|qqbot:qqbot/g;
+    const s = fs.readFileSync(process.env.QQBOT_TPL, "utf8").replace(re, (m) => repl[m]);
     fs.writeFileSync(process.env.QQBOT_DST, s, "utf8");
   ' || return 1
   chmod "$mode" "$dst" || return 1
@@ -985,6 +1130,13 @@ install_service() {
   cfg_file="$CONFIG_DIR/server.json"
 
   if [[ "$init_sys" == "systemd" ]]; then
+    local p
+    for p in "$node_bin" "$INSTALL_DIR" "$CONFIG_DIR"; do
+      if [[ "$p" == /root/* || "$p" == /home/* || "$p" == /run/user/* ]]; then
+        err "systemd 单元启用了 ProtectHome=true，无法访问家目录路径: $p（请改用系统路径 Node 及非家目录路径，或使用 --no-service）"
+        return 1
+      fi
+    done
     ensure_service_user || return 1
     render_deploy_template "$INSTALL_DIR/deploy/qqbot-push.service" /etc/systemd/system/qqbot-push.service 0644 "$node_bin" "$cfg_file" || return 1
     systemctl daemon-reload
@@ -993,7 +1145,7 @@ install_service() {
     elif [[ "$action" == "update" ]]; then
       err "新版配置校验失败（${LAST_CONFIG_ERR}），中止更新。"
       return 1
-    elif [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
+    elif is_missing_qq_cred_err; then
       warn "尚未填写 QQ 凭据，服务暂未启动。运行 qqbot-push bind 完成绑定。"
     else
       warn "配置未通过校验（${LAST_CONFIG_ERR}），服务暂未启动。"
@@ -1006,7 +1158,7 @@ install_service() {
     elif [[ "$action" == "update" ]]; then
       err "新版配置校验失败（${LAST_CONFIG_ERR}），中止更新。"
       return 1
-    elif [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
+    elif is_missing_qq_cred_err; then
       warn "尚未填写 QQ 凭据，服务暂未启动。运行 qqbot-push bind 完成绑定。"
     else
       warn "配置未通过校验（${LAST_CONFIG_ERR}），服务暂未启动。"
@@ -1086,18 +1238,223 @@ do_log() {
   fi
 }
 
+default_stats_file() {
+  if [[ "$EUID" -eq 0 ]]; then
+    printf '/var/lib/qqbot-push/stats.json'
+  else
+    printf '%s/.local/state/qqbot-push/stats.json' "$HOME"
+  fi
+}
+
+do_stats() {
+  local cfg_file="$CONFIG_DIR/server.json"
+  local fallback_stats
+  fallback_stats="$(default_stats_file)"
+  local listen scheme tls_cert
+  listen="$(effective_listen)"
+  scheme="$(effective_scheme)"
+  tls_cert="$(read_cfg_tls_cert)"
+  local -a extra_env=()
+  if [[ "$scheme" == "https" && -n "$tls_cert" && -r "$tls_cert" ]]; then
+    extra_env=(NODE_EXTRA_CA_CERTS="$tls_cert")
+  fi
+  env "${extra_env[@]}" QQBOT_CFG="$cfg_file" QQBOT_STATS_FALLBACK="$fallback_stats" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" QQBOT_STATS_JSON="$STATS_JSON" node <<'NODE'
+const fs = require("node:fs");
+let cfg = {};
+try {
+  if (fs.existsSync(process.env.QQBOT_CFG)) {
+    cfg = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
+  }
+} catch {}
+
+const statsFile = (cfg?.stats && typeof cfg.stats.file === "string" && cfg.stats.file.trim())
+  ? cfg.stats.file.trim()
+  : process.env.QQBOT_STATS_FALLBACK;
+const httpEnabled = cfg?.stats?.http_endpoint === true || cfg?.stats?.httpEndpoint === true;
+
+async function loadStats() {
+  if (httpEnabled) {
+    const scheme = process.env.QQBOT_SCHEME === "https" ? "https" : "http";
+    let target = String(process.env.QQBOT_LISTEN || "127.0.0.1:7319").trim();
+    if (target.startsWith("0.0.0.0:")) target = "127.0.0.1:" + target.slice("0.0.0.0:".length);
+    else if (target.startsWith("[::]:")) target = "[::1]:" + target.slice("[::]:".length);
+    else if (target.startsWith("*:")) target = "127.0.0.1:" + target.slice(2);
+    try {
+      const res = await fetch(`${scheme}://${target}/stats`, { signal: AbortSignal.timeout(2000), redirect: "error" });
+      if (res.ok) return { source: `${scheme}://${target}/stats`, data: await res.json() };
+    } catch {}
+  }
+  if (!fs.existsSync(statsFile)) {
+    console.error(`尚未生成统计文件: ${statsFile}（请在 server.json 配置 stats.file 并产生推送后再查看）`);
+    process.exit(1);
+  }
+  try {
+    return { source: statsFile, data: JSON.parse(fs.readFileSync(statsFile, "utf8")) };
+  } catch {
+    console.error(`统计文件 JSON 无效: ${statsFile}`);
+    process.exit(1);
+  }
+}
+
+(async () => {
+  const { source, data } = await loadStats();
+  if (process.env.QQBOT_STATS_JSON === "1") {
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  console.log(`统计来源: ${source}`);
+  if (data.updated_at) console.log(`更新时间: ${data.updated_at}`);
+  const tokens = data.tokens && typeof data.tokens === "object" ? Object.entries(data.tokens) : [];
+  tokens.sort((a, b) => {
+    const ta = (a[1].ok || 0) + (a[1].partial || 0) + (a[1].failed || 0);
+    const tb = (b[1].ok || 0) + (b[1].partial || 0) + (b[1].failed || 0);
+    return tb - ta || a[0].localeCompare(b[0]);
+  });
+  console.log("");
+  console.log("TOKEN              TOTAL    OK  PART  FAIL  RATE  CIRC  STATE      LAST_SENT             LAST_ERROR");
+  console.log("-----------------  -----  ----  ----  ----  ----  ----  ---------  --------------------  ----------");
+  for (const [name, s] of tokens) {
+    const total = (s.ok || 0) + (s.partial || 0) + (s.failed || 0);
+    const lastSent = s.last_sent_at ? String(s.last_sent_at).replace("T", " ").slice(0, 19) : "-";
+    const row = [
+      name.slice(0, 17).padEnd(17),
+      String(total).padStart(5),
+      String(s.ok || 0).padStart(4),
+      String(s.partial || 0).padStart(4),
+      String(s.failed || 0).padStart(4),
+      String(s.rate_limited || 0).padStart(4),
+      String(s.circuit_open || 0).padStart(4),
+      String(s.circuit_state || "closed").padEnd(9),
+      lastSent.padEnd(20),
+      String(s.last_error || "-"),
+    ].join("  ");
+    console.log(row);
+  }
+  const bots = data.bots && typeof data.bots === "object" ? Object.entries(data.bots) : [];
+  if (bots.length > 0) {
+    console.log("");
+    console.log("BOT                OK    FAIL  RATE  CIRC  STATE      LAST_ERROR");
+    console.log("-----------------  ----  ----  ----  ----  ---------  ----------");
+    for (const [id, b] of bots) {
+      const row = [
+        id.slice(0, 17).padEnd(17),
+        String(b.ok || 0).padStart(4),
+        String(b.failed || 0).padStart(4),
+        String(b.rate_limited || 0).padStart(4),
+        String(b.circuit_open || 0).padStart(4),
+        String(b.circuit_state || "closed").padEnd(9),
+        String(b.last_error || "-"),
+      ].join("  ");
+      console.log(row);
+    }
+  }
+})();
+NODE
+}
+
+apply_config_change_with_rollback() {
+  local new_cfg="$1" backup="$2"
+  if ! write_config_atomic "$new_cfg"; then
+    return 1
+  fi
+  local has_validator=0
+  [[ -f "$INSTALL_DIR/node/qqbot-server.mjs" ]] && has_validator=1
+  if has_managed_service; then
+    local service_running=0 rollback=0
+    if [[ "$(detect_init)" == "systemd" ]] && systemctl is-active --quiet qqbot-push 2>/dev/null; then service_running=1; fi
+    if [[ "$(detect_init)" == "openrc" ]] && rc-service qqbot-push status >/dev/null 2>&1; then service_running=1; fi
+    if config_is_ready; then
+      if ! do_restart; then
+        err "服务未能加载新配置，正在恢复旧配置。"
+        rollback=1
+      fi
+    elif [[ "$service_running" -eq 1 ]] || ! is_missing_qq_cred_err; then
+      err "配置校验失败（${LAST_CONFIG_ERR}），正在恢复旧配置。"
+      rollback=1
+    else
+      warn "尚未填写 QQ 凭据，配置已写入，运行 qqbot-push bind 后生效。"
+    fi
+    if [[ "$rollback" -eq 1 ]]; then
+      if ! write_config_atomic "$backup"; then
+        PRESERVE_TMP=1
+        err "配置回滚失败，请手动恢复 $backup"
+      else
+        do_restart || warn "旧配置已恢复，但服务重启失败，请运行 qp log 排查。"
+      fi
+      return 1
+    fi
+  elif [[ "$has_validator" -eq 1 ]]; then
+    if ! config_is_ready; then
+      err "配置校验失败（${LAST_CONFIG_ERR}），正在恢复旧配置。"
+      if ! write_config_atomic "$backup"; then
+        PRESERVE_TMP=1
+        err "配置回滚失败，请手动恢复 $backup"
+      fi
+      return 1
+    fi
+  fi
+  return 0
+}
+
 do_token() {
   local cfg_file="$CONFIG_DIR/server.json"
   if [[ ! -f "$cfg_file" ]]; then
     err "未找到配置文件: $cfg_file"
     return 1
   fi
-  if [[ "$ASSUME_YES" -eq 0 && -t 0 ]]; then
-    read -r -p "在终端显示推送密钥？[y/N] " ans || ans="n"
-    [[ "$ans" =~ ^[Yy]$ ]] || return 0
+  local subcmd="${TOKEN_ARGS[0]:-show}"
+  case "$subcmd" in
+    show|list|add|rm|delete|rotate) ;;
+    *)
+      # Backward compatibility: `qp token <name>` -> show that token
+      subcmd="show"
+      TOKEN_ARGS=("show" "${TOKEN_ARGS[@]}")
+      ;;
+  esac
+  [[ "$subcmd" == "delete" ]] && subcmd="rm"
+
+  if [[ "$subcmd" == "list" ]]; then
+    printf '  推送地址: %s\n' "$(display_push_url)"
+    QQBOT_CFG="$cfg_file" node <<'NODE'
+const fs = require("node:fs");
+let c;
+try { c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8")); }
+catch { console.error("配置文件 JSON 无效。"); process.exit(1); }
+const isV2 = c.tokens && typeof c.tokens === "object" && !Array.isArray(c.tokens);
+const map = isV2
+  ? c.tokens
+  : (c.channels && typeof c.channels === "object" && !Array.isArray(c.channels) ? c.channels : { default: c });
+const explicitDef = String(c.default_token ?? c.defaultToken ?? c.default_channel ?? c.defaultChannel ?? "").trim();
+const def = explicitDef || (isV2 ? (Object.hasOwn(map, "default") ? "default" : Object.keys(map)[0]) : "default");
+for (const [name, tk] of Object.entries(map)) {
+  const star = name === def ? "*" : " ";
+  const rl = tk?.rate_limit ?? tk?.rateLimit;
+  const rlText = rl ? `${rl.per_minute ?? rl.perMinute ?? "-"}/${rl.burst ?? "-"}` : "default";
+  const hasUrl = !!(tk?.url_token || tk?.urlToken);
+  let targetsText = "";
+  if (Array.isArray(tk?.targets)) {
+    targetsText = tk.targets.map((t) => (t?.type === "smtp" ? "smtp" : `qq:${t?.bot || "default"}/${t?.scene || "c2c"}`)).join(",");
+  } else {
+    targetsText = `qq:${tk?.scene || "c2c"}`;
+  }
+  console.log(`  ${star} ${name.padEnd(16)} rate=${rlText.padEnd(8)} url=${hasUrl ? "yes" : "no "}  targets=[${targetsText}]`);
+}
+NODE
+    return $?
   fi
-  printf '  推送地址: %s\n' "$(display_push_url)"
-  QQBOT_CFG="$cfg_file" node <<'NODE'
+
+  if [[ "$subcmd" == "show" ]]; then
+    local filter_name="${TOKEN_ARGS[1]:-}"
+    if [[ "$ASSUME_YES" -eq 0 ]]; then
+      if [[ ! -t 0 ]]; then
+        err "非交互查看推送密钥需要显式传入 -y。"
+        return 1
+      fi
+      read -r -p "在终端显示推送密钥？[y/N] " ans || ans="n"
+      [[ "$ans" =~ ^[Yy]$ ]] || return 0
+    fi
+    printf '  推送地址: %s\n' "$(display_push_url)"
+    QQBOT_CFG="$cfg_file" QQBOT_FILTER="$filter_name" node <<'NODE'
 const fs = require("node:fs");
 let c;
 try {
@@ -1106,20 +1463,317 @@ try {
   console.error("配置文件 JSON 无效。");
   process.exit(1);
 }
-if (c.channels && typeof c.channels === "object" && !Array.isArray(c.channels)) {
-  for (const [name, ch] of Object.entries(c.channels)) {
+const filter = (process.env.QQBOT_FILTER || "").trim();
+const map = (c.tokens && typeof c.tokens === "object" && !Array.isArray(c.tokens))
+  ? c.tokens
+  : (c.channels && typeof c.channels === "object" && !Array.isArray(c.channels) ? c.channels : null);
+if (map) {
+  let matched = 0;
+  for (const [name, ch] of Object.entries(map)) {
+    if (filter && name !== filter) continue;
+    matched++;
     const tok = ch && typeof ch === "object" ? (ch.push_token ?? ch.pushToken) : "";
     console.log(`  [${name}] push_token = ${tok || "(未设置)"}`);
   }
+  if (filter && matched === 0) {
+    console.error(`未找到 Token: ${filter}`);
+    process.exit(1);
+  }
 } else {
+  if (filter && filter !== "default") {
+    console.error(`未找到 Token: ${filter}`);
+    process.exit(1);
+  }
   const tok = c.push_token ?? c.pushToken;
   console.log(`  [default] push_token = ${tok || "(来自环境变量 QQBOT_WEBHOOK_TOKEN)"}`);
 }
 NODE
+    return $?
+  fi
+
+  if [[ "$subcmd" == "rotate" ]]; then
+    local name=""
+    local is_url=0
+    local i
+    for ((i=1; i<${#TOKEN_ARGS[@]}; i++)); do
+      local a="${TOKEN_ARGS[$i]}"
+      if [[ "$a" == "--url" ]]; then
+        is_url=1
+      elif [[ "$a" == -* ]]; then
+        err "未知参数: $a（用法: qp token rotate <名称> [--url] [-y]）"
+        return 2
+      elif [[ -z "$name" ]]; then
+        name="$a"
+      else
+        err "多余参数: $a（用法: qp token rotate <名称> [--url] [-y]）"
+        return 2
+      fi
+    done
+    if [[ -z "$name" ]]; then
+      err "用法: qp token rotate <名称> [--url] [-y]"
+      return 2
+    fi
+    if [[ "$is_url" -eq 1 ]]; then
+      do_url_token rotate "$name"
+      return $?
+    fi
+    if [[ "$ASSUME_YES" -eq 0 ]]; then
+      if [[ ! -t 0 ]]; then
+        err "非交互轮换 push_token 需要显式传入 -y。"
+        return 1
+      fi
+      read -r -p "轮换 Token \"${name}\" 的 push_token？旧密钥将立即失效。[y/N] " ans || ans="n"
+      [[ "$ans" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
+    fi
+    ensure_tmp || return 1
+    local new_cfg backup tok_out
+    new_cfg="$(mktemp "$TMP_DIR/tokcfg.XXXXXX")" || return 1
+    backup="$(mktemp "$TMP_DIR/tokbak.XXXXXX")" || { rm -f "$new_cfg"; return 1; }
+    tok_out="$(mktemp "$TMP_DIR/tokval.XXXXXX")" || { rm -f "$new_cfg" "$backup"; return 1; }
+    chmod 0600 "$new_cfg" "$backup" "$tok_out" && cp "$cfg_file" "$backup"
+    if ! QQBOT_CFG="$cfg_file" QQBOT_NAME="$name" QQBOT_TOK_OUT="$tok_out" node <<'NODE' > "$new_cfg"
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const cfg = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
+const name = process.env.QQBOT_NAME;
+const map = (cfg.tokens && typeof cfg.tokens === "object" && !Array.isArray(cfg.tokens))
+  ? cfg.tokens
+  : (cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels) ? cfg.channels : null);
+const entry = map ? (Object.hasOwn(map, name) ? map[name] : null) : (name === "default" ? cfg : null);
+if (!entry || typeof entry !== "object") {
+  console.error(`未找到 Token: ${name}`);
+  process.exit(1);
+}
+const secret = randomBytes(32).toString("hex");
+delete entry.pushToken;
+entry.push_token = secret;
+fs.writeFileSync(process.env.QQBOT_TOK_OUT, secret, { mode: 0o600 });
+process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
+NODE
+    then
+      rm -f "$new_cfg" "$backup" "$tok_out"
+      return 1
+    fi
+    if apply_config_change_with_rollback "$new_cfg" "$backup"; then
+      printf '  [%s] 新 push_token = %s\n' "$name" "$(<"$tok_out")"
+      ok "push_token 已轮换。"
+    else
+      rm -f "$new_cfg" "$backup" "$tok_out"
+      return 1
+    fi
+    rm -f "$new_cfg" "$backup" "$tok_out"
+    return 0
+  fi
+
+  if [[ "$subcmd" == "rm" ]]; then
+    local name="${TOKEN_ARGS[1]:-}"
+    if [[ -z "$name" ]]; then
+      err "用法: qp token rm <名称> [-y]"
+      return 2
+    fi
+    if [[ "$ASSUME_YES" -eq 0 ]]; then
+      if [[ ! -t 0 ]]; then
+        err "非交互删除 Token 需要显式传入 -y。"
+        return 1
+      fi
+      read -r -p "确认删除 Token \"${name}\"？[y/N] " ans || ans="n"
+      [[ "$ans" =~ ^[Yy]$ ]] || { info "已取消。"; return 0; }
+    fi
+    ensure_tmp || return 1
+    local new_cfg backup
+    new_cfg="$(mktemp "$TMP_DIR/tokcfg.XXXXXX")" || return 1
+    backup="$(mktemp "$TMP_DIR/tokbak.XXXXXX")" || { rm -f "$new_cfg"; return 1; }
+    chmod 0600 "$new_cfg" "$backup" && cp "$cfg_file" "$backup"
+    if ! QQBOT_CFG="$cfg_file" QQBOT_NAME="$name" node <<'NODE' > "$new_cfg"
+const fs = require("node:fs");
+const cfg = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
+const name = process.env.QQBOT_NAME;
+const isV2 = cfg.tokens && typeof cfg.tokens === "object" && !Array.isArray(cfg.tokens);
+const map = isV2 ? cfg.tokens : (cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels) ? cfg.channels : null);
+if (!map || !Object.hasOwn(map, name)) {
+  console.error(`未找到 Token: ${name}`);
+  process.exit(1);
+}
+const keys = Object.keys(map);
+if (keys.length <= 1) {
+  console.error("无法删除最后一个 Token。");
+  process.exit(1);
+}
+delete map[name];
+const nextDefault = Object.keys(map)[0];
+if (isV2 && (cfg.default_token === name || cfg.defaultToken === name)) {
+  delete cfg.defaultToken;
+  cfg.default_token = nextDefault;
+} else if (!isV2 && (cfg.default_channel === name || cfg.defaultChannel === name)) {
+  delete cfg.defaultChannel;
+  cfg.default_channel = nextDefault;
+}
+process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
+NODE
+    then
+      rm -f "$new_cfg" "$backup"
+      return 1
+    fi
+    if apply_config_change_with_rollback "$new_cfg" "$backup"; then
+      ok "已删除 Token: $name"
+    else
+      rm -f "$new_cfg" "$backup"
+      return 1
+    fi
+    rm -f "$new_cfg" "$backup"
+    return 0
+  fi
+
+  if [[ "$subcmd" == "add" ]]; then
+    local name="${TOKEN_ARGS[1]:-}"
+    if [[ -z "$name" || ! "$name" =~ ^[A-Za-z0-9._-]+$ || "$name" == "__proto__" || "$name" == "constructor" || "$name" == "prototype" ]]; then
+      err "用法: qp token add <名称> [--bot <id>] [--scene <c2c|group|channel|dms>] --target <openid> [--markdown=true|false] [--prefix <前缀>] [--strip-urls] [--rate <每分钟/突发>] [--url-token]"
+      return 2
+    fi
+    local opt_bot="" opt_scene="c2c" opt_target="" opt_md="" opt_prefix="" opt_strip="0" opt_rate="" opt_url="0"
+    local i=2
+    while [[ $i -lt ${#TOKEN_ARGS[@]} ]]; do
+      local a="${TOKEN_ARGS[$i]}"
+      case "$a" in
+        --bot) opt_bot="${TOKEN_ARGS[$((i+1))]:-}"; i=$((i+2)) ;;
+        --bot=*) opt_bot="${a#*=}"; i=$((i+1)) ;;
+        --scene) opt_scene="${TOKEN_ARGS[$((i+1))]:-}"; i=$((i+2)) ;;
+        --scene=*) opt_scene="${a#*=}"; i=$((i+1)) ;;
+        --target) opt_target="${TOKEN_ARGS[$((i+1))]:-}"; i=$((i+2)) ;;
+        --target=*) opt_target="${a#*=}"; i=$((i+1)) ;;
+        --markdown=*) opt_md="${a#*=}"; i=$((i+1)) ;;
+        --no-markdown) opt_md="false"; i=$((i+1)) ;;
+        --prefix) opt_prefix="${TOKEN_ARGS[$((i+1))]:-}"; i=$((i+2)) ;;
+        --prefix=*) opt_prefix="${a#*=}"; i=$((i+1)) ;;
+        --strip-urls) opt_strip="1"; i=$((i+1)) ;;
+        --rate) opt_rate="${TOKEN_ARGS[$((i+1))]:-}"; i=$((i+2)) ;;
+        --rate=*) opt_rate="${a#*=}"; i=$((i+1)) ;;
+        --url-token) opt_url="1"; i=$((i+1)) ;;
+        *) err "未知参数: $a"; return 2 ;;
+      esac
+    done
+    if [[ -z "$opt_target" ]]; then
+      err "缺少 --target <openid>"
+      return 2
+    fi
+    ensure_tmp || return 1
+    local new_cfg backup tok_out
+    new_cfg="$(mktemp "$TMP_DIR/tokcfg.XXXXXX")" || return 1
+    backup="$(mktemp "$TMP_DIR/tokbak.XXXXXX")" || { rm -f "$new_cfg"; return 1; }
+    tok_out="$(mktemp "$TMP_DIR/tokval.XXXXXX")" || { rm -f "$new_cfg" "$backup"; return 1; }
+    chmod 0600 "$new_cfg" "$backup" "$tok_out" && cp "$cfg_file" "$backup"
+    if ! QQBOT_CFG="$cfg_file" QQBOT_NAME="$name" QQBOT_BOT="$opt_bot" QQBOT_SCENE="$opt_scene" QQBOT_TARGET="$opt_target" \
+         QQBOT_MD="$opt_md" QQBOT_PREFIX="$opt_prefix" QQBOT_STRIP="$opt_strip" QQBOT_RATE="$opt_rate" QQBOT_URL="$opt_url" \
+         QQBOT_TOK_OUT="$tok_out" node <<'NODE' > "$new_cfg"
+const fs = require("node:fs");
+const { randomBytes } = require("node:crypto");
+const cfg = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
+if (!cfg.tokens || typeof cfg.tokens !== "object" || Array.isArray(cfg.tokens)) {
+  console.error("当前配置为旧版 channels 格式；请先升级为 bots + tokens 结构后再使用 qp token add。");
+  process.exit(1);
+}
+const name = process.env.QQBOT_NAME;
+if (Object.hasOwn(cfg.tokens, name)) {
+  console.error(`Token "${name}" 已存在。`);
+  process.exit(1);
+}
+const bots = cfg.bots && typeof cfg.bots === "object" && !Array.isArray(cfg.bots) ? cfg.bots : {};
+let botId = (process.env.QQBOT_BOT || "").trim();
+if (!botId) {
+  const botKeys = Object.keys(bots);
+  if (botKeys.length === 1) botId = botKeys[0];
+  else {
+    console.error("请通过 --bot <id> 指定要使用的 Bot。");
+    process.exit(1);
+  }
+}
+if (!Object.hasOwn(bots, botId)) {
+  console.error(`未找到 Bot: ${botId}`);
+  process.exit(1);
+}
+const existingSecrets = new Set(
+  Object.values(cfg.tokens)
+    .filter((x) => x && typeof x === "object")
+    .flatMap((x) => [x.push_token, x.pushToken, x.url_token, x.urlToken])
+    .filter((x) => typeof x === "string"),
+);
+function genUniqueSecret() {
+  let s;
+  do { s = randomBytes(32).toString("hex"); } while (existingSecrets.has(s));
+  existingSecrets.add(s);
+  return s;
+}
+const pushToken = genUniqueSecret();
+const entry = {
+  push_token: pushToken,
+  targets: [
+    {
+      type: "qq",
+      bot: botId,
+      scene: process.env.QQBOT_SCENE || "c2c",
+      target: process.env.QQBOT_TARGET,
+    },
+  ],
+};
+let urlToken = "";
+if (process.env.QQBOT_URL === "1") {
+  urlToken = genUniqueSecret();
+  entry.url_token = urlToken;
+}
+if (process.env.QQBOT_RATE) {
+  const parts = process.env.QQBOT_RATE.split("/");
+  const pm = Number(parts[0]);
+  const burst = parts.length > 1 ? Number(parts[1]) : Math.max(1, Math.min(5, Math.ceil(pm / 4)));
+  if (!Number.isInteger(pm) || pm <= 0 || !Number.isInteger(burst) || burst <= 0) {
+    console.error("无效的 --rate 格式，示例: --rate 15/4");
+    process.exit(1);
+  }
+  entry.rate_limit = { per_minute: pm, burst };
+}
+const content = {};
+if (process.env.QQBOT_MD === "false" || process.env.QQBOT_MD === "0") content.markdown = false;
+else if (process.env.QQBOT_MD === "true" || process.env.QQBOT_MD === "1") content.markdown = true;
+if (process.env.QQBOT_PREFIX) content.title_prefix = process.env.QQBOT_PREFIX;
+if (process.env.QQBOT_STRIP === "1") content.strip_urls = true;
+if (Object.keys(content).length > 0) entry.content = content;
+cfg.tokens[name] = entry;
+fs.writeFileSync(process.env.QQBOT_TOK_OUT, JSON.stringify({ pushToken, urlToken }), { mode: 0o600 });
+process.stdout.write(JSON.stringify(cfg, null, 2) + "\n");
+NODE
+    then
+      rm -f "$new_cfg" "$backup" "$tok_out"
+      return 1
+    fi
+    if apply_config_change_with_rollback "$new_cfg" "$backup"; then
+      QQBOT_TOK_OUT="$tok_out" QQBOT_NAME="$name" QQBOT_BASE="$(display_push_url)" node -e '
+        const fs = require("node:fs");
+        const { pushToken, urlToken } = JSON.parse(fs.readFileSync(process.env.QQBOT_TOK_OUT, "utf8"));
+        console.log(`  [${process.env.QQBOT_NAME}] push_token = ${pushToken}`);
+        if (urlToken) {
+          const base = process.env.QQBOT_BASE.replace(/\/push$/, "");
+          console.log(`  [${process.env.QQBOT_NAME}] url = ${base}/hook/${urlToken}`);
+        }
+      '
+      ok "已新增 Token: $name"
+    else
+      rm -f "$new_cfg" "$backup" "$tok_out"
+      return 1
+    fi
+    rm -f "$new_cfg" "$backup" "$tok_out"
+    return 0
+  fi
 }
 
 has_managed_service() {
-  [[ "$NO_SERVICE" -eq 0 && ( -f /etc/systemd/system/qqbot-push.service || -f /etc/init.d/qqbot-push ) ]]
+  [[ "$NO_SERVICE" -eq 0 && "$(id -u)" -eq 0 ]] || return 1
+  local cfg_file="$CONFIG_DIR/server.json"
+  if [[ -f /etc/systemd/system/qqbot-push.service ]] && grep -Fq -- "--config $cfg_file" /etc/systemd/system/qqbot-push.service 2>/dev/null; then
+    return 0
+  fi
+  if [[ -f /etc/init.d/qqbot-push ]] && grep -Fq -- "$cfg_file" /etc/init.d/qqbot-push 2>/dev/null; then
+    return 0
+  fi
+  return 1
 }
 
 do_url_token() {
@@ -1129,7 +1783,7 @@ do_url_token() {
     err "未找到配置文件: $cfg_file"
     return 1
   fi
-  if [[ -n "$channel_name" && ! "$channel_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  if [[ -n "$channel_name" && ( ! "$channel_name" =~ ^[A-Za-z0-9._-]+$ || "$channel_name" == "__proto__" || "$channel_name" == "constructor" || "$channel_name" == "prototype" ) ]]; then
     err "无效的通道名: $channel_name"
     return 1
   fi
@@ -1165,10 +1819,15 @@ if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) {
   console.error("配置文件顶层必须是 JSON 对象。"); process.exit(1);
 }
 const requested = (process.env.QQBOT_CH || "").trim();
-const defaultName = String(cfg.default_channel ?? cfg.defaultChannel ?? "default").trim() || "default";
+const isV2 = cfg.tokens && typeof cfg.tokens === "object" && !Array.isArray(cfg.tokens);
+const explicitDef = String(cfg.default_token ?? cfg.defaultToken ?? cfg.default_channel ?? cfg.defaultChannel ?? "").trim();
+const defaultName = explicitDef || (isV2 ? (Object.hasOwn(cfg.tokens, "default") ? "default" : Object.keys(cfg.tokens)[0]) : "default") || "default";
 let channelName = requested || defaultName;
 let channel;
-if (cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)) {
+if (isV2) {
+  if (!Object.hasOwn(cfg.tokens, channelName)) { console.error(`未找到 Token: ${channelName}`); process.exit(1); }
+  channel = cfg.tokens[channelName];
+} else if (cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)) {
   if (!Object.hasOwn(cfg.channels, channelName)) { console.error(`未找到通道: ${channelName}`); process.exit(1); }
   channel = cfg.channels[channelName];
 } else {
@@ -1181,9 +1840,11 @@ if (!channel || typeof channel !== "object" || Array.isArray(channel)) {
 }
 const action = process.env.URL_ACTION;
 const old = channel.url_token ?? channel.urlToken;
-const allChannels = cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)
-  ? Object.values(cfg.channels).filter((x) => x && typeof x === "object" && !Array.isArray(x))
-  : [channel];
+const allChannels = isV2
+  ? Object.values(cfg.tokens).filter((x) => x && typeof x === "object" && !Array.isArray(x))
+  : cfg.channels && typeof cfg.channels === "object" && !Array.isArray(cfg.channels)
+    ? Object.values(cfg.channels).filter((x) => x && typeof x === "object" && !Array.isArray(x))
+    : [channel];
 const existingSecrets = new Set(allChannels.flatMap((x) => [x.push_token, x.pushToken, x.url_token, x.urlToken]).filter((x) => typeof x === "string"));
 function newUrlToken() {
   let token;
@@ -1262,7 +1923,10 @@ NODE
     url_channel_name="$(QQBOT_CFG="$cfg_file" node -e '
       try {
         const c = JSON.parse(require("node:fs").readFileSync(process.env.QQBOT_CFG, "utf8"));
-        process.stdout.write(String(c.default_channel ?? c.defaultChannel ?? "default").trim() || "default");
+        const isV2 = c.tokens && typeof c.tokens === "object" && !Array.isArray(c.tokens);
+        const explicit = String(c.default_token ?? c.defaultToken ?? c.default_channel ?? c.defaultChannel ?? "").trim();
+        const def = explicit || (isV2 ? (Object.hasOwn(c.tokens, "default") ? "default" : Object.keys(c.tokens)[0]) : "default");
+        process.stdout.write(def || "default");
       } catch {}
     ' 2>/dev/null || printf 'default')"
   fi
@@ -1292,7 +1956,7 @@ do_test() {
   scheme="$(effective_scheme)"
   tls_cert="$(read_cfg_tls_cert)"
   if ! config_is_ready; then
-    if [[ "$LAST_CONFIG_ERR" == *"invalid QQ Bot configuration"* ]]; then
+    if is_missing_qq_cred_err; then
       err "QQ 凭据尚未配置完整，请先运行 qqbot-push bind。"
     else
       err "配置校验失败: ${LAST_CONFIG_ERR}"
@@ -1306,18 +1970,38 @@ do_test() {
   if [[ "$scheme" == "https" && -n "$tls_cert" && -r "$tls_cert" ]]; then
     extra_env=(NODE_EXTRA_CA_CERTS="$tls_cert")
   fi
-  env "${extra_env[@]}" QQBOT_CFG="$cfg_file" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" QQBOT_CH="$target_ch" node <<'NODE'
+  env "${extra_env[@]}" QQBOT_CFG="$cfg_file" QQBOT_ENV_FILE="$CONFIG_DIR/env" QQBOT_LISTEN="$listen" QQBOT_SCHEME="$scheme" QQBOT_CH="$target_ch" node <<'NODE'
 const fs = require("node:fs");
 const c = JSON.parse(fs.readFileSync(process.env.QQBOT_CFG, "utf8"));
-const rawDef = c.default_channel ?? c.defaultChannel;
+const isV2 = c.tokens && typeof c.tokens === "object" && !Array.isArray(c.tokens);
+const rawDef = c.default_token ?? c.defaultToken ?? c.default_channel ?? c.defaultChannel;
 const reqCh = (process.env.QQBOT_CH || "").trim();
-const chName = reqCh || (typeof rawDef === "string" && rawDef.trim()) || "default";
-const ch = c.channels && typeof c.channels === "object" ? c.channels[chName] : (reqCh ? null : c);
+const defName = (typeof rawDef === "string" && rawDef.trim())
+  || (isV2 ? (Object.hasOwn(c.tokens, "default") ? "default" : Object.keys(c.tokens)[0]) : "default");
+const chName = reqCh || defName;
+const ch = isV2
+  ? (Object.hasOwn(c.tokens, chName) ? c.tokens[chName] : null)
+  : (c.channels && typeof c.channels === "object" ? (Object.hasOwn(c.channels, chName) ? c.channels[chName] : null) : (!reqCh || reqCh === defName ? c : null));
 if (!ch) {
   console.error(`未找到通道: ${chName}`);
   process.exit(1);
 }
-const token = ch.push_token ?? ch.pushToken ?? (!c.channels ? process.env.QQBOT_WEBHOOK_TOKEN : "");
+let fallbackEnvToken = process.env.QQBOT_WEBHOOK_TOKEN || "";
+if (!fallbackEnvToken && !isV2 && !c.channels && process.env.QQBOT_ENV_FILE && fs.existsSync(process.env.QQBOT_ENV_FILE)) {
+  try {
+    for (const rawLine of fs.readFileSync(process.env.QQBOT_ENV_FILE, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#")) continue;
+      const cleaned = line.startsWith("export ") ? line.slice(7).trim() : line;
+      if (cleaned.startsWith("QQBOT_WEBHOOK_TOKEN=")) {
+        let v = cleaned.slice("QQBOT_WEBHOOK_TOKEN=".length).trim();
+        if ((v.startsWith("\"") && v.endsWith("\"")) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+        fallbackEnvToken = v;
+      }
+    }
+  } catch {}
+}
+const token = ch.push_token ?? ch.pushToken ?? (!isV2 && !c.channels ? fallbackEnvToken : "");
 if (typeof token !== "string" || !token.trim()) {
   console.error("缺少 push_token，无法发起测试。");
   process.exit(1);
@@ -1342,7 +2026,14 @@ const sendTimeout = Number(c.send_timeout_ms ?? c.sendTimeoutMs) || 15_000;
     const reqId = res.headers.get("x-request-id") || "";
     const tag = reqId ? ` (req_id=${reqId})` : "";
     if (res.ok) {
-      console.log(`\x1b[32m[完成]\x1b[0m HTTP ${res.status}${tag}: ${text}`);
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch {}
+      if (parsed && parsed.partial === true) {
+        console.log(`\x1b[33m[部分成功]\x1b[0m HTTP ${res.status}${tag}: ${text}`);
+        console.log("\x1b[33m[注意]\x1b[0m 有部分目标投递失败，请运行 qp log 或 qp stats 排查。");
+      } else {
+        console.log(`\x1b[32m[完成]\x1b[0m HTTP ${res.status}${tag}: ${text}`);
+      }
       process.exit(0);
     }
     console.error(`\x1b[31m[错误]\x1b[0m HTTP ${res.status}${tag}: ${text}`);
@@ -1996,10 +2687,11 @@ do_menu() {
     printf '  \033[32m8.\033[0m 查看密钥\n'
     printf '  \033[32m9.\033[0m HTTPS 设置\n'
     printf '  \033[32ma.\033[0m URL-only 密钥\n'
+    printf '  \033[32ms.\033[0m 推送统计\n'
     printf '  \033[32md.\033[0m 环境自检\n\n'
     printf '  \033[90mu. 卸载\033[0m\n'
     printf '  \033[90m0. 退出\033[0m\n\n'
-    read -r -p "选择 [0-9/a/d/u]: " choice || break
+    read -r -p "选择 [0-9/a/s/d/u]: " choice || break
     printf '\n'
     case "$choice" in
       1)
@@ -2018,6 +2710,7 @@ do_menu() {
       8) do_token || true ;;
       9) do_tls || true ;;
       a|A) do_url_token show "$TARGET_CHANNEL" || true ;;
+      s|S) do_stats || true ;;
       d|D) do_doctor || true ;;
       u|U) do_uninstall && exit 0 || true ;;
       0) exit 0 ;;
@@ -2048,6 +2741,7 @@ main() {
     doctor) do_doctor ;;
     log) do_log ;;
     test) do_test "$TARGET_CHANNEL" ;;
+    stats) do_stats ;;
     token) do_token ;;
     url-token) do_url_token "$URL_TOKEN_ACTION" "$TARGET_CHANNEL" ;;
     tls) do_tls ;;

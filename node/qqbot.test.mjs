@@ -685,3 +685,29 @@ test("CLI scripts reject unknown flags, missing values, and invalid --timeout", 
   runExpectFail("./qqbot-send.mjs", ["--config", "a.json", "--unknown"])
   runExpectFail("./qqbot-send.mjs", ["--config"])
 })
+
+test("security regressions: truthy fail-closed on allow_custom_server, path traversal target, and blank code field", async () => {
+  assert.equal(
+    usable({ app_id: "1", app_secret: "s", target: "U1", server: "https://evil.example", allow_custom_server: "disabled" }),
+    false,
+  )
+  assert.equal(usable({ app_id: "1", app_secret: "s", target: ".." }), false)
+  assert.equal(usable({ app_id: "1", app_secret: "s", target: "U1", server: "https://api.bot.qq.com?foo=bar" }), false)
+
+  resetQqCache()
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("getAppAccessToken")) {
+      return new Response(JSON.stringify({ access_token: "tok", expires_in: 7200 }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ code: "   ", errcode: 11255, msg: "", message: "real error" }), { status: 200 })
+  }
+  try {
+    const res = await sendQqBot({ app_id: "1", app_secret: "s", scene: "c2c", target: "U1", markdown: false }, "hi")
+    assert.equal(res.ok, false)
+    assert.equal(res.code, 11255)
+    assert.equal(res.error, "real error")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})

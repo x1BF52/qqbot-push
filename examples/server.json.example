@@ -1,36 +1,85 @@
 {
   "listen": "127.0.0.1:7319",
-  "default_channel": "default",
+  "default_token": "tgq",
   "max_body_bytes": 65536,
   "max_message_chars": 4000,
   "max_inflight": 20,
   "send_timeout_ms": 15000,
-  "url_rate_limit": {
-    "per_minute": 10,
-    "burst": 3
+  "rate_limit": {
+    "per_minute": 20,
+    "burst": 5
   },
-  "channels": {
-    "default": {
-      "push_token": "",
+  "bot_rate_limit": {
+    "per_minute": 30,
+    "burst": 8
+  },
+  "circuit_breaker": {
+    "failure_threshold": 5,
+    "risk_threshold": 3,
+    "cooldown_ms": 60000,
+    "max_cooldown_ms": 300000
+  },
+  "stats": {
+    "file": "/var/lib/qqbot-push/stats.json",
+    "flush_interval_ms": 30000,
+    "http_endpoint": false
+  },
+  "bots": {
+    "main": {
       "app_id": "1900000001",
       "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-      "scene": "c2c",
-      "target": "USER_OPENID",
-      "markdown": true,
-      "sanitize_urls": true
-    },
-    "ops": {
-      "push_token": "",
-      "app_id": "1900000001",
-      "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
-      "scene": "group",
-      "target": "GROUP_OPENID",
-      "markdown": true,
-      "sanitize_urls": true,
-      "url_rate_limit": {
+      "rate_limit": {
+        "per_minute": 30,
+        "burst": 8
+      }
+    }
+  },
+  "tokens": {
+    "tgq": {
+      "push_token": "REPLACE_WITH_32_BYTE_HEX_TOKEN",
+      "rate_limit": {
         "per_minute": 10,
         "burst": 3
-      }
+      },
+      "content": {
+        "markdown": true,
+        "title_prefix": "[tgq] ",
+        "strip_urls": false
+      },
+      "targets": [
+        {
+          "type": "qq",
+          "bot": "main",
+          "scene": "c2c",
+          "target": "USER_OPENID"
+        }
+      ]
+    },
+    "tgwatch": {
+      "push_token": "REPLACE_WITH_ANOTHER_32_BYTE_HEX_TOKEN",
+      "rate_limit": {
+        "per_minute": 15,
+        "burst": 4
+      },
+      "content": {
+        "markdown": false,
+        "title_prefix": "[tgwatch] ",
+        "strip_urls": true
+      },
+      "targets": [
+        {
+          "type": "qq",
+          "bot": "main",
+          "scene": "c2c",
+          "target": "USER_OPENID"
+        },
+        {
+          "type": "qq",
+          "bot": "main",
+          "scene": "group",
+          "target": "GROUP_OPENID"
+        }
+      ]
     }
   }
 }

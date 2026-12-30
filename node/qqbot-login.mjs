@@ -86,8 +86,8 @@ function tryRenderQr(url) {
   return ""
 }
 
-function errorHint(error) {
-  const text = String(error || "")
+function errorHint(error, code) {
+  const text = `${code != null ? `${code} ` : ""}${String(error || "")}`
   const low = text.toLowerCase()
   if (text.includes("请求的资源不存在") || text.includes("11255") || text.includes("40011028")) {
     return "提示: target（OpenID）可能不属于当前机器人，请重新扫码绑定或核对 app_id 与 target。"
@@ -178,7 +178,7 @@ async function main() {
       console.log("✅ 测试消息发送成功！请检查手机 QQ。")
     } else {
       console.log(`⚠️ 测试消息发送失败 (status=${res.status ?? "?"}): ${res.error || "未知错误"}`)
-      const hint = errorHint(res.error)
+      const hint = errorHint(res.error, res.code)
       if (hint) console.log(`   ${hint}`)
     }
   }

@@ -7,7 +7,6 @@ description="qqbot-push Webhook to QQ Official Bot Relay"
 : "${command_user:=qqbot:qqbot}"
 : "${output_log:=/var/log/qqbot-push.log}"
 : "${error_log:=/var/log/qqbot-push.log}"
-: "${retry:=TERM/25/KILL/5}"
 
 # Optional: set `export QQBOT_WEBHOOK_TOKEN="..."` in /etc/conf.d/qqbot-push (mode 0600)
 # when using a single-channel qqbot.json.
@@ -33,5 +32,10 @@ start_pre() {
 		eerror "Config file not found: ${cfgfile}"
 		return 1
 	fi
-	checkpath -f -m 0640 -o "${command_user}" "${output_log}" "${error_log}"
+	checkpath -d -m 0750 -o "${command_user}" /var/lib/qqbot-push || return 1
+	checkpath -f -m 0640 -o "${command_user}" "${output_log}" || return 1
+	if [ "${error_log}" != "${output_log}" ]; then
+		checkpath -f -m 0640 -o "${command_user}" "${error_log}" || return 1
+	fi
+	return 0
 }

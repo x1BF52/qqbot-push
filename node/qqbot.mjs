@@ -43,11 +43,12 @@ export function isValidHttpsUrl(raw) {
 function truthy(v, fallback = false) {
   if (v == null) return fallback
   if (typeof v === "boolean") return v
-  if (typeof v === "number") return v !== 0
-  const t = String(v).trim().toLowerCase()
+  if (typeof v === "number") return Number.isFinite(v) ? v !== 0 : fallback
+  if (typeof v !== "string") return fallback
+  const t = v.trim().toLowerCase()
   if (["1", "true", "yes", "on"].includes(t)) return true
   if (["0", "false", "no", "off", ""].includes(t)) return false
-  return !!v
+  return fallback
 }
 
 function pick(obj, ...keys) {
@@ -85,12 +86,14 @@ function resolveTokenUrl(raw) {
   const text = String(raw ?? "").trim()
   if (!text) return { url: QQ_TOKEN_URL, error: "" }
   if (!isValidHttpsUrl(text)) return { url: "", error: "invalid HTTPS URL" }
-  let host = ""
+  let u
   try {
-    host = new URL(text).hostname.toLowerCase().replace(/\.$/, "")
+    u = new URL(text)
   } catch {
     return { url: "", error: "invalid HTTPS URL" }
   }
+  const host = u.hostname.toLowerCase().replace(/\.$/, "")
+  if (u.port || u.search || u.hash) return { url: "", error: "invalid token_url" }
   if (!QQ_TOKEN_HOSTS.has(host)) return { url: "", error: "invalid token_url host" }
   return { url: text.replace(/\/+$/, ""), error: "" }
 }
@@ -102,14 +105,16 @@ function resolveApiBase(c) {
     return { url: sandbox ? QQ_SANDBOX_BASE : QQ_API_BASE, error: "" }
   }
   if (!isValidHttpsUrl(server)) return { url: "", error: "invalid HTTPS URL" }
-  let host = ""
+  let u
   try {
-    host = new URL(server).hostname.toLowerCase().replace(/\.$/, "")
+    u = new URL(server)
   } catch {
     return { url: "", error: "invalid HTTPS URL" }
   }
+  if (u.search || u.hash) return { url: "", error: "invalid server URL" }
+  const host = u.hostname.toLowerCase().replace(/\.$/, "")
   const allowCustom = truthy(pick(c, "allow_custom_server", "allowCustomServer"), false)
-  if (!QQ_API_HOSTS.has(host) && !allowCustom) return { url: "", error: "invalid server host" }
+  if (!allowCustom && (u.port || !QQ_API_HOSTS.has(host))) return { url: "", error: "invalid server host" }
   return { url: server.replace(/\/+$/, ""), error: "" }
 }
 
@@ -119,7 +124,7 @@ export function usable(c) {
   if (tokenUrl && resolveTokenUrl(tokenUrl).error) return false
   if (resolveApiBase(c).error) return false
   const { appId, appSecret, scene, target } = qqResolved(c)
-  return !!appId && !!appSecret && !!target && QQ_SCENES.has(scene)
+  return !!appId && !!appSecret && !!target && target !== "." && target !== ".." && QQ_SCENES.has(scene)
 }
 
 // QQ Bot C2C/Group plain text rejects unwhitelisted URLs (code 40054005).
@@ -138,7 +143,7 @@ const MARKDOWN_BLOCK_RE = /^\s*(?:```|~~~|#|>|[-*+]\s|\d+\.\s|\|)/m
 
 export function formatQqMarkdown(title, body) {
   const titleText = String(title ?? "").trim()
-  const bodyText = String(body ?? "")
+  const bodyText = String(body ?? "").replace(/\r\n?/g, "\n")
   if (!bodyText) return titleText ? `### ${titleText}` : ""
   const sep = bodyText.indexOf("\n\n")
   const head = sep >= 0 ? bodyText.slice(0, sep) : bodyText
@@ -245,7 +250,18 @@ function pickCodeField(data) {
   if (!data || typeof data !== "object") return undefined
   for (const key of ["code", "errcode", "err_code", "StatusCode"]) {
     const v = data[key]
-    if (v != null && v !== "") return v
+    if (v == null) continue
+    if (typeof v === "string" && v.trim() === "") continue
+    return v
+  }
+  return undefined
+}
+
+function pickErrorText(data) {
+  if (!data || typeof data !== "object") return undefined
+  for (const key of ["msg", "errmsg", "description", "errorDescription", "message"]) {
+    const v = data[key]
+    if (typeof v === "string" && v.trim() !== "") return v
   }
   return undefined
 }
@@ -258,20 +274,17 @@ function qqMessageResult(res, parsed) {
   }
   const data = parsed.data
   const rawCode = pickCodeField(data)
-  const hasCode = rawCode != null && rawCode !== ""
-  const numCode = hasCode && typeof rawCode !== "boolean" ? Number(rawCode) : NaN
-  const codeOk = !hasCode || numCode === 0 || numCode === 200
+  const hasCode = rawCode != null
+  const intCode = hasCode ? codeToInt(rawCode) : undefined
+  const codeOk = !hasCode || intCode === 0 || intCode === 200
   const okBody = !(data && typeof data === "object" && data.ok === false) && codeOk
   if (res.ok && okBody) return { ok: true, status }
-  const msg =
-    data && typeof data === "object"
-      ? data.msg ?? data.errmsg ?? data.description ?? data.errorDescription ?? data.message
-      : undefined
+  const msg = pickErrorText(data)
   const fallback = res.ok ? (hasCode ? `code ${rawCode}` : "request rejected") : res.statusText || `HTTP ${status}`
   return {
     ok: false,
     status,
-    code: codeToInt(rawCode),
+    code: intCode,
     error: String(msg ?? fallback).slice(0, 200),
   }
 }
@@ -314,10 +327,11 @@ export async function qqAccessToken(c, failedToken = null) {
       return {
         ok: false,
         status: res.status,
-        error: String(data?.message ?? data?.msg ?? res.statusText ?? "failed to get QQ access_token").slice(0, 200),
+        error: String(data?.message || data?.msg || res.statusText || "failed to get QQ access_token").slice(0, 200),
       }
     }
-    const ttl = Math.max(10, Number(data?.expires_in) || 7200)
+    const rawTtl = Number(data?.expires_in)
+    const ttl = Number.isFinite(rawTtl) && rawTtl > 0 ? Math.min(86400 * 7, Math.max(10, rawTtl)) : 7200
     const exp = Date.now() + ttl * 1000
     const refreshAt = exp - Math.min(60_000, Math.floor((ttl * 1000) / 2))
     if (qqResetEpoch === resetEpoch) {
@@ -344,7 +358,7 @@ export async function qqAccessToken(c, failedToken = null) {
 function canFallbackFromMarkdown(res) {
   if (res.authError || !res.status || res.status === 429 || res.status >= 500) return false
   if (Number.isFinite(res.code) && QQ_MARKDOWN_FALLBACK_CODES.has(res.code)) return true
-  if ((res.status === 400 || res.status === 403) && /markdown|msg_type|not allowed|no permission|无权限|不支持/i.test(res.error || "")) {
+  if ((res.status === 400 || res.status === 403) && /\b(?:markdown|msg_type)\b/i.test(res.error || "")) {
     return true
   }
   return false
@@ -398,7 +412,7 @@ async function _sendQqBot(c, message = {}, opts = {}) {
   if (apiBaseRes.error) return { ok: false, error: apiBaseRes.error }
 
   const { appId, appSecret, scene, target } = qqResolved(c)
-  if (!appId || !appSecret || !target || !QQ_SCENES.has(scene)) {
+  if (!appId || !appSecret || !target || target === "." || target === ".." || !QQ_SCENES.has(scene)) {
     return { ok: false, error: "channel not configured" }
   }
 

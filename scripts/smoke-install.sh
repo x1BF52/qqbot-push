@@ -25,13 +25,20 @@ node -e '
   const fs = require("node:fs");
   const p = process.argv[1];
   const c = JSON.parse(fs.readFileSync(p, "utf8"));
-  c.channels.default.app_id = "1900000001";
-  c.channels.default.app_secret = "secret-value";
-  c.channels.default.target = "USER_OPENID_1";
+  c.bots.main.app_id = "1900000001";
+  c.bots.main.app_secret = "secret-value";
+  c.tokens.default.targets[0].target = "USER_OPENID_1";
   fs.writeFileSync(p, JSON.stringify(c, null, 2) + "\n");
 ' "$ETC/server.json"
 
 node "$APP/node/qqbot-server.mjs" --check --config "$ETC/server.json" | grep -q "config ok:"
+
+echo "2b) v2 token add / list / rotate / rm and reserved name rejection..."
+! "$BIN/qp" token add __proto__ --target X --no-service >/dev/null 2>&1
+"$BIN/qp" token add tgwatch --bot main --scene group --target GROUP_1 --markdown=false --prefix "[tgwatch] " --strip-urls --rate 15/4 --no-service >/dev/null
+"$BIN/qp" token list --no-service | grep -q "tgwatch"
+"$BIN/qp" token rotate tgwatch -y --no-service >/dev/null
+"$BIN/qp" token rm tgwatch -y --no-service >/dev/null
 
 echo "3) URL-only token create/rotate/revoke writes config and supports external proxy URL..."
 URL1="$(QQBOT_PUBLIC_URL="https://push.example.test" "$BIN/qp" url-token | sed -n 's#.*URL-only 推送地址: https://push.example.test/hook/##p')"
@@ -76,7 +83,7 @@ for recover in yes no; do
 done
 node -e 'if ((require("node:fs").statSync(process.argv[1]).mode & 0o777) !== 0o600) process.exit(1)' "$ETC/server.json"
 "$BIN/qp" url-token revoke -y >/dev/null
-node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); if (c.channels.default.url_token) process.exit(1)' "$ETC/server.json"
+node -e 'const c=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8")); if (c.tokens.default.url_token) process.exit(1)' "$ETC/server.json"
 
 echo "5) doctor runs cleanly on valid config (via qp alias), and invalid channel name is rejected..."
 "$BIN/qp" doctor >/dev/null

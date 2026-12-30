@@ -16,11 +16,14 @@ RestartSec=3
 TimeoutStopSec=25
 
 # Basic hardening
+UMask=0027
 NoNewPrivileges=yes
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadOnlyPaths=/opt/qqbot-push /etc/qqbot-push
+StateDirectory=qqbot-push
+StateDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target
